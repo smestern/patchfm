@@ -1,0 +1,95 @@
+"""Evaluate a Chronos-2 model (hub id or fine-tuned checkpoint) as a stim->response forecaster.
+
+The window set is fixed by --split/--n/--seed/--context/--horizon, so runs are comparable.
+Writes <out>/report.md, metrics.parquet and example plots.
+
+    uv run python scripts/evaluate.py --model amazon/chronos-2 --norm instance
+    uv run python scripts/evaluate.py --model amazon/chronos-2 --norm fixed
+    uv run python scripts/evaluate.py --model <run>/best --split heldout_sweeps
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+from patchfm import paths
+from patchfm.data.shards import ShardStore
+from patchfm.model.chronos2 import load_model
+from patchfm.model.evaluate import evaluate, headline, plot_examples, summarize
+from patchfm.model.windows import NORMS, eval_windows
+
+SPLITS = {  # name -> (split, heldout)
+    "val": ("val", None),
+    "test": ("test", None),
+    "heldout_sweeps": ("train", True),   # unseen sweeps of training cells
+}
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--model", required=True, help="HF hub id or checkpoint dir")
+    p.add_argument("--norm", choices=NORMS, help="default: the checkpoint's, else instance")
+    p.add_argument("--shards", default="v1_25k_f16", help="shard version under $PATCHFM_SHARDS_ROOT, or a path")
+    p.add_argument("--split", choices=list(SPLITS), default="val")
+    p.add_argument("--clamp-modes", nargs="+", default=["CC", "I0"])
+    p.add_argument("--context", type=int, default=8192)
+    p.add_argument("--horizon", type=int, default=1024)
+    p.add_argument("--n", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--batch", type=int, default=16)
+    p.add_argument("--spike-threshold", type=float, default=-20.0, help="mV")
+    p.add_argument("--out", help="output dir (default: $PATCHFM_RUNS_ROOT/eval/<model>_<norm>_C<C>_H<H>_<split>)")
+    args = p.parse_args()
+
+    shards = Path(args.shards) if Path(args.shards).is_dir() else paths.shards_root() / args.shards
+    store = ShardStore(shards)
+    model, meta = load_model(args.model, args.norm)
+    tag = re.sub(r"[^\w.-]+", "_", str(args.model).strip("/\\"))[-60:]
+    out = Path(args.out) if args.out else paths.runs_root() / "eval" / f"{tag}_{meta['norm']}_C{args.context}_H{args.horizon}_{args.split}"
+    out.mkdir(parents=True, exist_ok=True)
+
+    split, heldout = SPLITS[args.split]
+    t0 = time.time()
+    w, rows = eval_windows(store, args.n, args.context + args.horizon, split=split, clamp_modes=args.clamp_modes,
+                           heldout=heldout, seed=args.seed)
+    print(f"{len(rows)} {args.split} windows loaded in {time.time() - t0:.0f} s; evaluating {args.model} ({meta['norm']} norm)")
+    t0 = time.time()
+    df, extra = evaluate(model, meta["norm"], store, w, rows, args.context, args.horizon, batch_size=args.batch,
+                         spike_threshold_mV=args.spike_threshold)
+    print(f"done in {time.time() - t0:.0f} s")
+
+    df.to_parquet(out / "metrics.parquet", index=False)
+    head = headline(df, extra["loss"])
+    (out / "summary.json").write_text(json.dumps({"args": vars(args), "meta": meta, "headline": head}, indent=1, default=str))
+    plot_examples(extra["examples"], store, args.context, out / "examples.png",
+                  f"{args.model} ({meta['norm']} norm), {args.split}: context {args.context}, horizon {args.horizon} samples")
+
+    ms = 1e3 / store.rate_hz
+    fam = summarize(df, ("dandiset_id", "clamp_mode", "stim_family"))
+    fam = fam[fam.windows >= 10].sort_values("windows", ascending=False).head(25)
+    L = [f"# Eval: {args.model}\n",
+         f"Norm `{meta['norm']}`; shards `{shards}`; split **{args.split}** ({len(rows)} windows, seed {args.seed}); "
+         f"context {args.context} ({args.context * ms:.0f} ms), horizon {args.horizon} ({args.horizon * ms:.0f} ms).\n",
+         "Metrics are means over windows in response units (mV for CC/I0). `crps` is the quantile CRPS. "
+         "`pers_*` is the persistence baseline (it repeats the last context value; its CRPS is the MAE). "
+         "Spike metrics use the median forecast, with spikes counted as upward crossings of "
+         f"{args.spike_threshold:g} mV. `gamma` is the Kistler coincidence factor (+/-2 ms).\n",
+         "## Headline (CC/I0)\n", "\n".join(f"- {k}: {v:.4g}" for k, v in head.items()), "",
+         "## By dandiset and clamp mode\n", summarize(df).round(3).to_markdown(), "",
+         "## By stimulus family (>= 10 windows)\n", fam.round(3).to_markdown(), "",
+         "## Examples\n", "![examples](examples.png)\n"]
+    (out / "report.md").write_text("\n".join(L), encoding="utf-8")
+    print("\n".join(f"  {k}: {v:.4g}" for k, v in head.items()))
+    print(f"wrote {out / 'report.md'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

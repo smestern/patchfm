@@ -70,6 +70,40 @@ w, rows = store.sample_windows(rng, 32, 25_000, split="train", clamp_modes=["CC"
 w, rows = store.sample_windows(rng, 8, 25_000, same_cell_k=4)   # [8, 4, L, 2], 4 sweeps per cell
 ```
 
+## Phase C: stim→response model (Chronos-2 fine-tune)
+
+```powershell
+uv run python scripts/evaluate.py --model amazon/chronos-2 --norm instance   # zero-shot baseline on val
+uv run python scripts/train.py --set model=autogluon/chronos-2-small run_name=smoke max_steps=500
+uv run python scripts/train.py                                  # full run, configs/train.yaml
+uv run python scripts/train.py --resume $env:PATCHFM_RUNS_ROOT\c2_ft_v1
+uv run python scripts/evaluate.py --model <run>\best --split heldout_sweeps
+uv run tensorboard --logdir $env:PATCHFM_RUNS_ROOT
+```
+
+Runs and eval reports go to `PATCHFM_RUNS_ROOT`, which defaults to `<data root>/runs`.
+
+- **Backbone:** [amazon/chronos-2](https://huggingface.co/amazon/chronos-2) is a 120M encoder-only model, Apache-2.0. [autogluon/chronos-2-small](https://huggingface.co/autogluon/chronos-2-small) (28M) is for smoke runs. We call `Chronos2Model.forward` directly from our own loop (`scripts/train.py`), because `Chronos2Pipeline.fit` needs in-memory series.
+- **Task:** each window is one Chronos-2 *group* of two rows. The stimulus row is a known covariate, with its future given. The response row is the target. The model forecasts the response over the horizon from the past stimulus and response plus the future stimulus. The default context and horizon are 4096 + 4096 samples (164 + 164 ms). The model returns quantile forecasts.
+- **Normalization (`norm`):** Chronos-2 scales each row by its context std. A CC stimulus that is zero before a step gets scale 1e-5, so the step that follows is multiplied by 1e5, and a quiet baseline does the same to the spikes that follow. `norm: fixed` instead normalizes with the manifest's train-split stats per clamp mode and keeps absolute Vm. `norm: instance` is the stock scaling. The norm in use is saved in each checkpoint's `patchfm.json`.
+- **Precision:** training runs in bf16 autocast, but the patch-embedding and quantile-output layers run in fp32. In bf16 they put 0.3–1 mV steps into forecasts of quiet traces.
+- **Memory (Windows):** when VRAM runs out the driver spills into system RAM instead of failing, and steps get about 20× slower. `chronos-2` at 32 windows × 8192 samples needs about 28 GiB, so the config uses a micro-batch of 16 with `grad_accum: 2`. `train.py` warns if peak memory goes above 85%.
+- **Evaluation:** a fixed window set is drawn from val, test or held-out sweeps, split evenly across dandisets. Metrics are in mV:
+  - quantile CRPS;
+  - RMSE of the median, both overall and with spikes masked out;
+  - 10–90% coverage;
+  - spike count error and the Kistler coincidence factor Γ (±2 ms) on the median forecast;
+  - a persistence baseline.
+
+  A spike is an excursion above −20 mV that peaks at least 10 mV higher and ends within 5 ms. Both rules are needed: noise around −20 mV and depolarization block (some cells sit above −20 mV for a whole large step) would otherwise count as spikes.
+- **Run directory:**
+  - `config.yaml`, `run.json` (provenance);
+  - `cell_map.parquet` (cell_uid → cell_idx);
+  - `tb/`;
+  - `last/` (model plus optimizer state; Ctrl+C saves it);
+  - `best/` (lowest val loss);
+  - `val/step_*.png`.
+
 ### Known dataset quirks (found on pilot files)
 - **000008**: data is labelled `volts` / `amperes` with conversion 1.0, but the values are mV / pA. The stimulus is 0.9 s while the response is 1.0 s, and `starting_time` is NaN.
 - **000020**: Allen MIES export. CC and VC sweeps are mixed, including test-pulse and seal sweeps (`EXTP*`). Aborted sweeps are zero-filled to the protocol length; for example, one 34 s ramp is 91% padding. `valid_duration_s` excludes this padding.

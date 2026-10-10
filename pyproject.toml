@@ -16,10 +16,22 @@ dependencies = [
     "pynwb>=2.8",
     "tabulate>=0.10.0",
     "scipy>=1.18.1",
+    "torch>=2.14",
+    "chronos-forecasting>=2.3",
+    "tensorboard>=2.18",
 ]
 
 [dependency-groups]
 dev = ["pytest>=8"]
+
+# CUDA wheels for the local RTX 3090 (driver supports CUDA 13).
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
 
 [build-system]
 requires = ["hatchling"]

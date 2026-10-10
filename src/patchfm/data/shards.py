@@ -296,6 +296,10 @@ class ShardStore:
         self._length = s["length"].to_numpy(np.int64)
         self._offsets = s[["stim_offset", "resp_offset"]].to_numpy(np.float32)
         self._cell = s["cell_idx"].to_numpy()
+        self._split = s["split"].to_numpy()
+        self._mode = s["clamp_mode"].to_numpy()
+        self._heldout = s["heldout_sweep"].to_numpy(bool)
+        self._dandiset = s["dandiset_id"].to_numpy()
         self._row_start = self.cells["row_start"].to_numpy()
         self._row_end = self.cells["row_end"].to_numpy()
         self._mm: dict[int, np.ndarray] = {}
@@ -325,25 +329,28 @@ class ShardStore:
     def cell_rows(self, cell_idx: int) -> range:
         return range(int(self._row_start[cell_idx]), int(self._row_end[cell_idx]))
 
-    def rows(self, split=None, clamp_modes=None, heldout: bool | None = None, min_length: int = 0) -> np.ndarray:
+    def rows(self, split=None, clamp_modes=None, heldout: bool | None = None, min_length: int = 0,
+             dandisets=None) -> np.ndarray:
         m = self._length >= min_length
         if split is not None:
-            m &= self.sweeps["split"].isin([split] if isinstance(split, str) else split).to_numpy()
+            m &= np.isin(self._split, [split] if isinstance(split, str) else list(split))
         if clamp_modes is not None:
-            m &= self.sweeps["clamp_mode"].isin(clamp_modes).to_numpy()
+            m &= np.isin(self._mode, list(clamp_modes))
         if heldout is not None:
-            m &= (self.sweeps["heldout_sweep"].to_numpy() == heldout)
+            m &= self._heldout == heldout
+        if dandisets is not None:
+            m &= np.isin(self._dandiset, [dandisets] if isinstance(dandisets, str) else list(dandisets))
         return np.flatnonzero(m)
 
     def sample_windows(self, rng: np.random.Generator, n: int, length: int, *, split=None, clamp_modes=None,
-                       heldout: bool | None = None, same_cell_k: int | None = None):
+                       heldout: bool | None = None, dandisets=None, same_cell_k: int | None = None):
         """Random windows, sampled uniformly over time (rows weighted by length).
 
         Returns (windows, rows): [n, length, 2] and [n], or with same_cell_k:
         [n, k, length, 2] and [n, k], where each group of k comes from one cell
         (distinct sweeps when the cell has at least k eligible ones).
         """
-        rows = self.rows(split, clamp_modes, heldout, min_length=length)
+        rows = self.rows(split, clamp_modes, heldout, min_length=length, dandisets=dandisets)
         if rows.size == 0:
             raise ValueError("no sweeps match the filters / window length")
         w = (self._length[rows] - length + 1).astype(np.float64)
@@ -363,6 +370,18 @@ class ShardStore:
         starts = rng.integers(0, self._length[flat] - length + 1)
         wins = np.stack([self.window(i, s, length) for i, s in zip(flat, starts)])
         return wins.reshape(n, same_cell_k, length, 2), out_rows
+
+    def norm_params(self, rows) -> tuple[np.ndarray, np.ndarray]:
+        """Per-row (mean, std), each float32 [n, 2], from the train-split stats of each row's clamp mode."""
+        st = self.manifest["norm_stats"]
+        modes = self._mode[np.asarray(rows)]
+        mean = np.zeros((modes.size, 2), np.float32)
+        std = np.ones((modes.size, 2), np.float32)
+        for mode in np.unique(modes):
+            sel = modes == mode
+            mean[sel] = [st[mode][c]["mean"] for c in CHANNELS]
+            std[sel] = [st[mode][c]["std"] for c in CHANNELS]
+        return mean, std
 
     def normalize(self, x: np.ndarray, clamp_mode: str) -> np.ndarray:
         st = self.manifest["norm_stats"][clamp_mode]

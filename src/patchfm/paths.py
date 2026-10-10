@@ -46,6 +46,16 @@ def shards_root() -> Path:
     return Path(env) if env else data_root() / "shards"
 
 
+RUNS_ENV_VAR = "PATCHFM_RUNS_ROOT"
+DEFAULT_TRAIN_CONFIG = REPO_ROOT / "configs" / "train.yaml"
+
+
+def runs_root() -> Path:
+    """Training runs and evaluation outputs (checkpoints, TensorBoard logs, reports)."""
+    env = os.environ.get(RUNS_ENV_VAR)
+    return Path(env) if env else data_root() / "runs"
+
+
 def describe() -> str:
     src = f"${ENV_VAR}" if os.environ.get(ENV_VAR) else f"fallback (set ${ENV_VAR} to override)"
     return f"data root: {data_root()}  [{src}]"

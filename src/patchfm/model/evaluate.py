@@ -1,0 +1,143 @@
+"""Run a model over a fixed window set; per-window metrics, summaries and example plots."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import matplotlib
+import numpy as np
+import pandas as pd
+import torch
+
+from patchfm.data.shards import ShardStore
+from patchfm.model.chronos2 import forward, quantile_levels, to_device
+from patchfm.model.metrics import window_metrics
+from patchfm.model.windows import RESP, STIM, chronos2_batch, prepare, to_physical
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+META_COLUMNS = ("dandiset_id", "clamp_mode", "stim_family", "cell_idx", "split")
+SUMMARY_METRICS = ("crps", "mae_median", "rmse_median", "rmse_subthreshold", "coverage_80",
+                   "n_spikes_true", "n_spikes_pred", "gamma")
+
+
+@torch.no_grad()
+def evaluate(model, norm: str, store: ShardStore, windows: np.ndarray, rows: np.ndarray, context_len: int,
+             horizon: int, *, batch_size: int = 16, n_examples: int = 8, spike_threshold_mV: float = -20.0,
+             device="cuda") -> tuple[pd.DataFrame, dict]:
+    """Model and persistence metrics per window, plus the mean loss and examples to plot.
+
+    windows [n, >= C+H, 2] in mV/pA; each window's first C+H samples are used.
+    Persistence repeats the last context value (its CRPS is the MAE).
+    """
+    was_training = model.training
+    model.eval()
+    windows = windows[:, :context_len + horizon]
+    quantiles = quantile_levels(model)
+    lv = {q: int(np.argmin(np.abs(quantiles - q))) for q in (0.1, 0.5, 0.9)}
+    modes = store.sweeps["clamp_mode"].to_numpy()[rows]
+    frames, losses, kept = [], [], {}
+    want = _example_picks(store, windows, rows, context_len, n_examples, spike_threshold_mV)
+    for s in range(0, len(rows), batch_size):
+        w, r = windows[s:s + batch_size], rows[s:s + batch_size]
+        b = to_device(chronos2_batch(prepare(store, w, r, norm), context_len, horizon), device)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=str(device).startswith("cuda")):
+            loss, q = forward(model, b)
+        q = to_physical(store, q.float().cpu().numpy(), r, norm)
+        target = w[:, context_len:, RESP]
+        m = window_metrics(target, q, quantiles, modes[s:s + batch_size], store.rate_hz,
+                           spike_threshold_mV=spike_threshold_mV)
+        last = np.repeat(w[:, context_len - 1:context_len, RESP][:, None], horizon, axis=2)
+        p = window_metrics(target, last, np.array([0.5], np.float32), modes[s:s + batch_size], store.rate_hz,
+                           spike_threshold_mV=spike_threshold_mV)
+        frames.append(pd.concat([m, p.add_prefix("pers_")], axis=1))
+        losses.append(float(loss) * len(r))
+        for j in range(len(r)):
+            if s + j in want:
+                kept[s + j] = {"window": w[j], "row": int(r[j]),
+                               "q10": q[j, lv[0.1]], "q50": q[j, lv[0.5]], "q90": q[j, lv[0.9]]}
+    model.train(was_training)
+    df = pd.concat(frames, ignore_index=True)
+    meta = store.sweeps.iloc[rows][list(META_COLUMNS)].reset_index()
+    df = pd.concat([meta.rename(columns={"index": "row"}), df], axis=1)
+    return df, {"loss": sum(losses) / len(rows), "examples": [kept[i] for i in sorted(kept)]}
+
+
+def _example_picks(store, windows, rows, context_len, n, threshold) -> set[int]:
+    """Up to n/2 CC/I0 windows that reach spike threshold in the horizon and the rest that don't,
+    taken round-robin across dandisets."""
+    modes = store.sweeps["clamp_mode"].to_numpy()[rows]
+    dsets = store.sweeps["dandiset_id"].to_numpy()[rows]
+    cc = np.isin(modes, ["CC", "I0"])
+    spiking = cc & (windows[:, context_len:, RESP].max(axis=1) >= threshold)
+    picks = []
+    for mask, k in ((spiking, n // 2), (cc & ~spiking, n - n // 2)):
+        queues = [list(np.flatnonzero(mask & (dsets == d))) for d in np.unique(dsets)]
+        while k > 0 and any(queues):
+            for q in queues:
+                if q and k > 0:
+                    picks.append(int(q.pop(0)))
+                    k -= 1
+    return set(picks)
+
+
+def summarize(df: pd.DataFrame, by=("dandiset_id", "clamp_mode")) -> pd.DataFrame:
+    """Mean of each metric per group (NaN-aware), model next to persistence, plus window counts."""
+    cols = [c for c in SUMMARY_METRICS if c in df] + [f"pers_{c}" for c in ("crps", "rmse_median", "gamma") if f"pers_{c}" in df]
+    g = df.groupby(list(by)) if by else df.assign(_all="all").groupby("_all")
+    out = g[cols].mean()
+    out.insert(0, "windows", g.size())
+    return out
+
+
+def headline(df: pd.DataFrame, loss: float) -> dict:
+    """Scalars for logging: loss plus CC/I0 means (mV)."""
+    cc = df[df.clamp_mode.isin(["CC", "I0"])]
+    out = {"loss": loss}
+    for c in ("crps", "rmse_median", "rmse_subthreshold", "coverage_80", "gamma", "pers_crps"):
+        if c in cc and cc[c].notna().any():
+            out[f"cc_{c}"] = float(cc[c].mean())
+    spk = cc[cc.n_spikes_true > 0]
+    if len(spk):
+        out["cc_spike_count_err"] = float((spk.n_spikes_pred - spk.n_spikes_true).abs().mean())
+    return out
+
+
+def plot_examples(examples: list[dict], store: ShardStore, context_len: int, out: Path, title: str,
+                  show_context_ms: float = 40.0) -> None:
+    if not examples:
+        return
+    units = store.manifest["units"]
+    s = store.sweeps
+    ncol = min(4, len(examples))
+    nrow = -(-len(examples) // ncol)
+    fig, ax = plt.subplots(2 * nrow, ncol, figsize=(4.2 * ncol, 4.0 * nrow), squeeze=False,
+                           gridspec_kw={"height_ratios": [3, 1] * nrow})
+    tail = int(show_context_ms * 1e-3 * store.rate_hz)
+    for k, ex in enumerate(examples):
+        a, b = ax[2 * (k // ncol), k % ncol], ax[2 * (k // ncol) + 1, k % ncol]
+        w, i = ex["window"], ex["row"]
+        t0 = context_len - min(tail, context_len)
+        t = (np.arange(t0, len(w)) - context_len) / store.rate_hz * 1e3
+        th = np.arange(len(w) - context_len) / store.rate_hz * 1e3
+        a.plot(t, w[t0:, RESP], color="k", lw=0.6, label="recorded")
+        a.fill_between(th, ex["q10"], ex["q90"], color="C0", alpha=0.3, lw=0, label="10-90%")
+        a.plot(th, ex["q50"], color="C0", lw=0.7, label="median")
+        a.axvline(0, color="0.6", lw=0.5, ls="--")
+        b.plot(t, w[t0:, STIM], color="C1", lw=0.6)
+        b.axvline(0, color="0.6", lw=0.5, ls="--")
+        mode = s.clamp_mode.iloc[i]
+        a.set_title(f"{s.dandiset_id.iloc[i]} {mode} | {s.stim_family.iloc[i]}\ncell {s.cell_idx.iloc[i]}", fontsize=7)
+        a.set_ylabel(units[mode]["response"], fontsize=7)
+        b.set_ylabel(units[mode]["stimulus"], fontsize=7)
+        b.set_xlabel("ms from forecast start", fontsize=7)
+        if k == 0:
+            a.legend(fontsize=6, loc="upper left")
+    for k in range(len(examples), nrow * ncol):
+        ax[2 * (k // ncol), k % ncol].axis("off")
+        ax[2 * (k // ncol) + 1, k % ncol].axis("off")
+    fig.suptitle(title, fontsize=9)
+    fig.tight_layout()
+    fig.savefig(out, dpi=110)
+    plt.close(fig)

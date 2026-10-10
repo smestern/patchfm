@@ -1,0 +1,25 @@
+# Fine-tune Chronos-2 as a stim->response model (scripts/train.py). Output: $PATCHFM_RUNS_ROOT/<run_name>/
+run_name: c2_ft_v1
+shards: v1_25k_f16
+model: amazon/chronos-2        # autogluon/chronos-2-small (28M) for smoke runs
+norm: fixed                    # fixed: manifest train stats per clamp mode | instance: Chronos-2's per-row scaling
+clamp_modes: [CC, I0]          # VC later
+context_len: 4096              # 164 ms at 25 kHz (pretrained max 8192)
+horizon: 4096                  # response to the next 164 ms of stimulus, in one pass (pretrained max 1024)
+
+batch_size: 16                 # windows per micro-batch; 32 x 8192 samples needs ~28 GiB with chronos-2
+grad_accum: 2                  # effective batch 32 windows
+lr: 5.0e-5
+min_lr_frac: 0.1               # cosine decay to lr * min_lr_frac
+warmup_steps: 1000
+weight_decay: 0.01
+grad_clip: 1.0
+max_steps: 50000               # optimizer steps
+
+workers: 6
+seed: 0
+log_every: 50
+eval_every: 1000
+eval_windows: 1024             # fixed val set (patchfm.model.windows.eval_windows with eval_seed)
+eval_seed: 0
+save_every: 2000
