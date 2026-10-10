@@ -1,23 +1,27 @@
 """Fine-tune Chronos-2 on the training shards as a stim->response model (configs/train.yaml).
 
-    uv run python scripts/train.py                                    # new run: $PATCHFM_RUNS_ROOT/<run_name>
+    uv run python scripts/train.py --resume --stop-at 08:00   # start or continue <run_name>; save + exit at 8 am
+    uv run python scripts/train.py --resume --max-hours 3
     uv run python scripts/train.py --set model=autogluon/chronos-2-small run_name=smoke max_steps=500
-    uv run python scripts/train.py --resume <run dir> [--set max_steps=80000]
+    uv run python scripts/train.py --resume <run dir> --set max_steps=80000
 
-Ctrl+C saves last/ and exits; resume continues from there. Run layout:
-  config.yaml, run.json      resolved config; data and code provenance
-  cell_map.parquet           cell_uid -> cell_idx of the shards trained on
-  tb/                        TensorBoard (uv run tensorboard --logdir <runs root>)
-  last/                      model + train_state.pt (optimizer, scheduler, step)
-  best/                      lowest val loss
-  val/step_NNNNNN.png        example val forecasts at each eval
+Stopping: press Ctrl+C once (saves last/ after the current step, then exits; press it again
+to quit without saving), create a file named STOP in the run dir, or use --stop-at/--max-hours.
+last/ is also saved every save_every_minutes, so a crash or power cut loses at most that much.
+
+Run dir ($PATCHFM_RUNS_ROOT/<run_name>):
+  progress.png            training curves, redrawn at every eval
+  val/latest.png          forecasts for the same val windows at every eval (val/step_NNNNNN.png keeps each one)
+  train.log, history.csv  everything printed and every logged metric, across sessions
+  last/                   model + train_state.pt (optimizer, scheduler, step, RNG) for resuming
+  best/                   lowest val loss; snapshots/step_NNNNNN/: model-only copies
+  config.yaml, run.json, cell_map.parquet, tb/
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import shutil
 import sys
 import time
@@ -33,79 +37,58 @@ from patchfm import paths
 from patchfm.data.shards import ShardStore, _git_commit
 from patchfm.model.chronos2 import forward, load_model, save_model, to_device
 from patchfm.model.evaluate import evaluate, headline, plot_examples
+from patchfm.model.training import (History, Stopper, deadline, find_last, load_train_state, lr_factor,
+                                    param_groups, plot_progress, save_last)
 from patchfm.model.windows import WindowBatches, eval_windows
-
-
-def lr_factor(cfg: dict):
-    warm, total, floor = cfg["warmup_steps"], cfg["max_steps"], cfg["min_lr_frac"]
-
-    def f(step: int) -> float:
-        if step < warm:
-            return (step + 1) / warm
-        prog = min(1.0, (step - warm) / max(1, total - warm))
-        return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * prog))
-    return f
-
-
-def param_groups(model, weight_decay: float) -> list[dict]:
-    """No weight decay on norms, biases and token embeddings."""
-    decay, no_decay = [], []
-    for name, p in model.named_parameters():
-        if p.requires_grad:
-            (decay if p.ndim >= 2 and not name.startswith("shared") else no_decay).append(p)
-    return [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
-
-
-def save_last(model, opt, sched, step: int, best: float, run_dir: Path, meta: dict, horizon: int) -> None:
-    tmp, last = run_dir / "last.tmp", run_dir / "last"
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    save_model(model, tmp, {**meta, "step": step}, horizon)
-    torch.save({"optimizer": opt.state_dict(), "scheduler": sched.state_dict(), "step": step, "best_val_loss": best},
-               tmp / "train_state.pt")
-    if last.exists():
-        shutil.rmtree(last)
-    tmp.rename(last)
 
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", default=str(paths.DEFAULT_TRAIN_CONFIG))
-    p.add_argument("--resume", help="run dir to continue from its last/ checkpoint")
+    p.add_argument("--resume", nargs="?", const="", metavar="RUN_DIR",
+                   help="continue a run from its last checkpoint; without RUN_DIR, the config's run_name "
+                        "(started fresh if it has no checkpoint yet)")
     p.add_argument("--set", nargs="+", default=[], metavar="KEY=VALUE", help="config overrides (YAML values)")
+    p.add_argument("--stop-at", metavar="HH:MM", help="save and exit at this local time")
+    p.add_argument("--max-hours", type=float, help="save and exit after this many hours")
     args = p.parse_args()
     overrides = {k: yaml.safe_load(v) for k, v in (s.split("=", 1) for s in args.set)}
 
-    if args.resume:
-        run_dir = Path(args.resume)
-        cfg = {**yaml.safe_load((run_dir / "config.yaml").read_text()), **overrides}
-    else:
-        cfg = {**yaml.safe_load(Path(args.config).read_text()), **overrides}
+    cfg = {**yaml.safe_load(Path(args.config).read_text()), **overrides}
+    if args.resume is None:
         run_dir = paths.runs_root() / cfg["run_name"]
         if run_dir.exists():
-            p.error(f"{run_dir} exists; pass --resume {run_dir} or choose another run_name")
+            p.error(f"{run_dir} exists; continue it with --resume, or choose another run_name")
+    else:
+        run_dir = Path(args.resume) if args.resume else paths.runs_root() / cfg["run_name"]
+        if args.resume and not run_dir.is_dir():
+            p.error(f"no run at {run_dir}")
+        if (run_dir / "config.yaml").exists():
+            cfg = {**yaml.safe_load((run_dir / "config.yaml").read_text()), **overrides}
+    ckpt = find_last(run_dir) if run_dir.exists() else None
+    (run_dir / "val").mkdir(parents=True, exist_ok=True)
+
+    def log(msg: str) -> None:
+        print(msg, flush=True)
+        with open(run_dir / "train.log", "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+
     shards = paths.shards_root() / cfg["shards"]
     store = ShardStore(shards)
     C, H, bs, accum = cfg["context_len"], cfg["horizon"], cfg["batch_size"], cfg["grad_accum"]
-
     torch.manual_seed(cfg["seed"])
     torch.backends.cuda.matmul.fp32_precision = "tf32"
-    model, meta = load_model(run_dir / "last" if args.resume else cfg["model"], cfg["norm"])
+    model, meta = load_model(ckpt or cfg["model"], cfg["norm"])
     meta.update(base_model=cfg["model"], shards_version=store.manifest["version"], context_len=C, horizon=H,
                 clamp_modes=cfg["clamp_modes"], run=str(run_dir))
     model.train()
     opt = torch.optim.AdamW(param_groups(model, cfg["weight_decay"]), lr=cfg["lr"], fused=True)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_factor(cfg))
     step, best = 0, float("inf")
-    if args.resume:
-        st = torch.load(run_dir / "last" / "train_state.pt", weights_only=False)
-        opt.load_state_dict(st["optimizer"])
-        sched.load_state_dict(st["scheduler"])
+    if ckpt:
+        st = load_train_state(ckpt, opt, sched)
         step, best = st["step"], st["best_val_loss"]
-        print(f"resuming {run_dir} at step {step}")
     else:
-        run_dir.mkdir(parents=True)
-        (run_dir / "val").mkdir()
         store.cells[["cell_uid", "cell_idx"]].to_parquet(run_dir / "cell_map.parquet", index=False)
         run_info = {"created": time.strftime("%Y-%m-%dT%H:%M:%S"), "git_commit": _git_commit(),
                     "shards": str(shards), "shards_created": store.manifest["created"],
@@ -113,8 +96,14 @@ def main() -> int:
                     "chronos_forecasting": version("chronos-forecasting"), "gpu": torch.cuda.get_device_name(0)}
         (run_dir / "run.json").write_text(json.dumps(run_info, indent=1))
     (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
-    print(f"run: {run_dir}\nmodel: {meta['base_model']} ({sum(p.numel() for p in model.parameters()) / 1e6:.0f}M), "
-          f"norm {cfg['norm']}, context {C}, horizon {H}, batch {bs}x{accum}")
+
+    until = deadline(args.stop_at, args.max_hours)
+    stopper = Stopper(run_dir, until)
+    history = History(run_dir / "history.csv", resume_step=step)
+    log(f"=== {time.strftime('%Y-%m-%d %H:%M')} {'resuming from ' + ckpt.name + ' at step ' + str(step) if ckpt else 'new run'}: "
+        f"{run_dir}\n{meta['base_model']} ({sum(p.numel() for p in model.parameters()) / 1e6:.0f}M), norm {cfg['norm']}, "
+        f"context {C}, horizon {H}, batch {bs}x{accum}, {cfg['max_steps']} steps"
+        + (f"; stopping at {until:%a %H:%M}" if until else ""))
 
     workers = cfg["workers"]
     data = DataLoader(
@@ -124,74 +113,105 @@ def main() -> int:
         prefetch_factor=4 if workers else None)
     val_w, val_r = eval_windows(store, cfg["eval_windows"], C + H, split="val", clamp_modes=cfg["clamp_modes"],
                                 seed=cfg["eval_seed"])
-    writer = SummaryWriter(run_dir / "tb", purge_step=step if args.resume else None)
+    writer = SummaryWriter(run_dir / "tb", purge_step=step + 1 if ckpt else 0)
 
-    def run_eval():
+    def run_eval() -> dict:
         df, extra = evaluate(model, cfg["norm"], store, val_w, val_r, C, H, batch_size=bs)
         head = headline(df, extra["loss"])
         for k, v in head.items():
             writer.add_scalar(f"val/{k}", v, step)
-        plot_examples(extra["examples"], store, C, run_dir / "val" / f"step_{step:06d}.png", f"{run_dir.name} step {step}")
-        print(f"[{step}] val " + " ".join(f"{k} {v:.4g}" for k, v in head.items()), flush=True)
+        history.add("val", step, **head)
+        png = run_dir / "val" / f"step_{step:06d}.png"
+        plot_examples(extra["examples"], store, C, png, f"{run_dir.name} step {step}")
+        shutil.copyfile(png, run_dir / "val" / "latest.png")
+        plot_progress(history.frame(), run_dir / "progress.png", run_dir.name)
+        log(f"[{step}] val " + " ".join(f"{k} {v:.4g}" for k, v in head.items()))
         return head
 
+    saved_step = step
+    last_save = time.time()
+
+    def checkpoint() -> None:
+        nonlocal saved_step, last_save
+        t = time.time()
+        save_last(model, opt, sched, step, best, run_dir, meta, H)
+        saved_step, last_save = step, time.time()
+        log(f"[{step}] saved last/ ({last_save - t:.0f} s)")
+
     it = iter(data)
-    t_log, loss_sum, n_loss, bad_steps = time.time(), torch.zeros((), device="cuda"), 0, 0
+    t_log, paused, n_micro = time.time(), 0.0, 0
+    loss_sum = torch.zeros((), device="cuda")
+    bad_steps, gn = 0, torch.zeros(())
     total_mem = torch.cuda.get_device_properties(0).total_memory
+    reason = None
     try:
         if step == 0:
             run_eval()
-        while step < cfg["max_steps"]:
+        while step < cfg["max_steps"] and not stopper.check():
             for _ in range(accum):
                 b = to_device(next(it), "cuda")
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     loss, _ = forward(model, b)
                 (loss / accum).backward()
                 loss_sum += loss.detach()
-                n_loss += 1
+                n_micro += 1
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])
             if torch.isfinite(gn):
                 opt.step()
                 bad_steps = 0
             else:
                 bad_steps += 1
-                print(f"[{step}] non-finite grad norm; step skipped", flush=True)
+                log(f"[{step}] non-finite grad norm; step skipped")
                 if bad_steps >= 20:
                     raise RuntimeError("20 consecutive non-finite steps")
             opt.zero_grad(set_to_none=True)
             sched.step()
             step += 1
 
-            if step == 10 and torch.cuda.max_memory_allocated() > 0.85 * total_mem:
-                print(f"WARNING: peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB of {total_mem / 2**30:.0f} GiB. "
-                      "On Windows the driver spills into system RAM instead of failing, which is ~20x slower. "
-                      "Lower batch_size and raise grad_accum.", flush=True)
+            if step % 10 == 0 and torch.cuda.max_memory_allocated() > 0.85 * total_mem:
+                log(f"WARNING: peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB of {total_mem / 2**30:.0f} GiB. "
+                    "On Windows the driver spills into system RAM instead of failing, which is ~20x slower. "
+                    "Lower batch_size and raise grad_accum.")
+                torch.cuda.reset_peak_memory_stats()
             if step % cfg["log_every"] == 0:
-                dt = time.time() - t_log
-                train_loss = float(loss_sum) / n_loss
-                rate = cfg["log_every"] * accum * bs / dt
-                writer.add_scalar("train/loss", train_loss, step)
-                writer.add_scalar("train/lr", sched.get_last_lr()[0], step)
-                writer.add_scalar("train/grad_norm", float(gn), step)
-                writer.add_scalar("train/windows_per_s", rate, step)
-                writer.add_scalar("train/peak_mem_gib", torch.cuda.max_memory_allocated() / 2**30, step)
-                print(f"[{step}] loss {train_loss:.4f} lr {sched.get_last_lr()[0]:.2e} gn {float(gn):.2f} "
-                      f"{rate:.0f} win/s {dt / cfg['log_every']:.2f} s/step", flush=True)
-                t_log, loss_sum, n_loss = time.time(), torch.zeros((), device="cuda"), 0
+                dt = time.time() - t_log - paused
+                vals = {"loss": float(loss_sum) / n_micro, "lr": sched.get_last_lr()[0], "grad_norm": float(gn),
+                        "windows_per_s": n_micro * bs / dt, "peak_mem_gib": torch.cuda.max_memory_allocated() / 2**30}
+                for k, v in vals.items():
+                    writer.add_scalar(f"train/{k}", v, step)
+                history.add("train", step, **vals)
+                log(f"[{step}] loss {vals['loss']:.4f} lr {vals['lr']:.2e} gn {vals['grad_norm']:.2f} "
+                    f"{vals['windows_per_s']:.0f} win/s {dt / (n_micro / accum):.2f} s/step")
+                t_log, paused, n_micro = time.time(), 0.0, 0
+                loss_sum.zero_()
+            t0 = time.time()
             if step % cfg["eval_every"] == 0 or step == cfg["max_steps"]:
                 head = run_eval()
                 if head["loss"] < best:
                     best = head["loss"]
                     save_model(model, run_dir / "best", {**meta, "step": step, "val": head}, H)
-                t_log = time.time()
-            if step % cfg["save_every"] == 0 or step == cfg["max_steps"]:
-                save_last(model, opt, sched, step, best, run_dir, meta, H)
-                t_log = time.time()
+            if step % cfg["snapshot_every"] == 0:
+                save_model(model, run_dir / "snapshots" / f"step_{step:06d}", {**meta, "step": step}, H)
+            if time.time() - last_save >= cfg["save_every_minutes"] * 60 or step == cfg["max_steps"]:
+                checkpoint()
+            paused += time.time() - t0
+        reason = stopper.check() or "max_steps reached"
     except KeyboardInterrupt:
-        print(f"interrupted at step {step}; saving last/", flush=True)
-        save_last(model, opt, sched, step, best, run_dir, meta, H)
+        log(f"[{step}] second Ctrl+C: exiting without saving; last/ is from step {saved_step}")
+        writer.close()
+        return 1
+    except Exception as e:  # noqa: BLE001
+        if not stopper.reason:
+            raise
+        # Ctrl+C also reaches the DataLoader workers, so the step in progress can fail; drop it.
+        reason = stopper.reason
+        log(f"[{step}] {type(e).__name__} after the stop request; dropping the step in progress")
+    if saved_step != step:
+        checkpoint()
+    plot_progress(history.frame(), run_dir / "progress.png", run_dir.name)
     writer.close()
-    print(f"done: step {step}, best val loss {best:.4f}; {run_dir}")
+    log(f"=== {time.strftime('%Y-%m-%d %H:%M')} stopped at step {step}/{cfg['max_steps']} ({reason}); best val loss {best:.4f}"
+        + (f"\nresume: uv run python scripts/train.py --resume {run_dir}" if step < cfg["max_steps"] else ""))
     return 0
 
 

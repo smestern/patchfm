@@ -75,8 +75,8 @@ w, rows = store.sample_windows(rng, 8, 25_000, same_cell_k=4)   # [8, 4, L, 2], 
 ```powershell
 uv run python scripts/evaluate.py --model amazon/chronos-2 --norm instance   # zero-shot baseline on val
 uv run python scripts/train.py --set model=autogluon/chronos-2-small run_name=smoke max_steps=500
-uv run python scripts/train.py                                  # full run, configs/train.yaml
-uv run python scripts/train.py --resume $env:PATCHFM_RUNS_ROOT\c2_ft_v1
+uv run python scripts/train.py --resume --stop-at 08:00         # start or continue the configs/train.yaml run
+uv run python scripts/train.py --resume --max-hours 3
 uv run python scripts/evaluate.py --model <run>\best --split heldout_sweeps
 uv run tensorboard --logdir $env:PATCHFM_RUNS_ROOT
 ```
@@ -96,13 +96,17 @@ Runs and eval reports go to `PATCHFM_RUNS_ROOT`, which defaults to `<data root>/
   - a persistence baseline.
 
   A spike is an excursion above −20 mV that peaks at least 10 mV higher and ends within 5 ms. Both rules are needed: noise around −20 mV and depolarization block (some cells sit above −20 mV for a whole large step) would otherwise count as spikes.
+- **Stopping and resuming:** the run is meant to be trained in sessions. To stop, press Ctrl+C once, create a file named `STOP` in the run dir, or pass `--stop-at HH:MM` / `--max-hours`. Each of these saves `last/` after the current step and exits; pressing Ctrl+C a second time quits without saving. `last/` is also saved every `save_every_minutes` (10), so a crash, a power cut or a closed window loses at most that much. Saves are crash-safe: the new checkpoint is written beside the old one before they're swapped, and resume picks the newest complete copy. `--resume` with no directory continues the config's `run_name`, or starts it if it has no checkpoint yet, so the same command works for every session.
+- **Human checks:** at every eval (`eval_every: 500`, about 8 min with chronos-2):
+  - `val/latest.png` shows forecasts for the same val windows each time;
+  - `val/step_*.png` keeps every one, so you can flip through them;
+  - `progress.png` redraws the curves: loss, CRPS vs persistence, RMSE, spike Γ, coverage, LR and throughput.
 - **Run directory:**
-  - `config.yaml`, `run.json` (provenance);
-  - `cell_map.parquet` (cell_uid → cell_idx);
-  - `tb/`;
-  - `last/` (model plus optimizer state; Ctrl+C saves it);
+  - `progress.png`, `val/`, and `train.log` / `history.csv` (both span sessions);
+  - `last/` (model, optimizer, scheduler, RNG);
   - `best/` (lowest val loss);
-  - `val/step_*.png`.
+  - `snapshots/step_*` (model only, every 10k steps);
+  - `config.yaml`, `run.json` (provenance), `cell_map.parquet` (cell_uid → cell_idx), `tb/`.
 
 ### Known dataset quirks (found on pilot files)
 - **000008**: data is labelled `volts` / `amperes` with conversion 1.0, but the values are mV / pA. The stimulus is 0.9 s while the response is 1.0 s, and `starting_time` is NaN.
