@@ -1,0 +1,23 @@
+# Training shard build (scripts/build_shards.py). Output: $PATCHFM_SHARDS_ROOT/<version>/
+version: v1_25k_f16
+rate_hz: 25000
+dtype: float16            # stored as (x - per-sweep median); offsets kept as float32 metadata
+shard_size_mb: 1024       # shards close at the first cell boundary past this size
+
+selection:
+  include_clamp_modes: [CC, I0, VC]
+  exclude_stimulus_regex: "^EXTP"   # Allen MIES pipeline test pulses (smoke test, bath, cell-attached, break-in)
+  min_duration_s: 0.1               # after trimming padded tails
+  # Post-unit-fix sanity checks for CC/I0. The baseline is the median Vm while no current
+  # is injected; a whole-sweep median would reject real large hyperpolarizing steps.
+  cc_baseline_range_mV: [-120, 60]
+  cc_max_abs_mV: 250                # amplifier saturation (e.g. a 000008 cell railed at +/-1025 mV)
+  vc_max_abs_command_mV: 200        # larger "commands" are CC protocols run in VC mode
+  vc_max_abs_pA: 20000              # Allen MIES VC current saturates at +/-20480 pA
+  vc_max_abs_holding_pA: 1000       # median current beyond this = very leaky recording (~0.6% of VC sweeps)
+
+split:
+  val_frac: 0.05            # by subject: all cells of an animal share a split
+  test_frac: 0.05
+  heldout_sweep_frac: 0.10  # within train cells, for evaluating learned per-cell embeddings
+  salt: "patchfm-v1"        # changing this reshuffles splits

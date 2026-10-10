@@ -1,0 +1,25 @@
+# Dandisets used for pretraining. Versions are pinned to published releases so
+# downloads and indexes are reproducible. Order = download order (smallest first).
+# pilot_path: one small asset (or a folder, with trailing slash) for --pilot runs.
+dandisets:
+  - id: "000008"
+    version: "0.211014.0809"
+    label: tolias_m1_patchseq
+    title: "Phenotypic variation within and across transcriptomic cell types in mouse motor cortex"
+    pilot_path: "sub-mouse-AEJGZ/sub-mouse-AEJGZ_ses-20180315-sample-2_slice-20180315-slice-2_cell-20180315-sample-2_icephys.nwb"  # 5.2 MB
+    expected_assets: 1328
+    # Metadata says volts/amperes (conversion 1.0) but the values are mV/pA.
+    # Multiplies the claimed-SI values to get true SI (applied in preprocessing).
+    unit_fix: {response_scale: 1.0e-3, stimulus_scale: 1.0e-12}
+  - id: "001776"
+    version: "0.261007.1914"
+    label: visual_pathways_icephys
+    title: "Intracellular Recordings for 'Single neuron diversity supports area functional specialization along the visual cortical pathways'"
+    pilot_path: "sub-A12W/sub-A12W_ses-20210804T174822_icephys.nwb"  # 6.9 MB
+    expected_assets: 483
+  - id: "000020"
+    version: "0.210913.1639"
+    label: allen_v1_patchseq
+    title: "Patch-seq recordings from mouse visual cortex"
+    pilot_path: "sub-599387254/sub-599387254_ses-601506492_icephys.nwb"  # 17.9 MB
+    expected_assets: 4435
