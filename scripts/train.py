@@ -9,12 +9,17 @@ Stopping: press Ctrl+C once (saves last/ after the current step, then exits; pre
 to quit without saving), create a file named STOP in the run dir, or use --stop-at/--max-hours.
 last/ is also saved every save_every_minutes, so a crash or power cut loses at most that much.
 
+Resuming refuses if the shards were rebuilt since the run started (e.g. a dandiset added), since
+that changes the data under the run. --allow-shard-change continues anyway: training draws from
+the new build, while the model keeps its norm stats and the val set stays the same windows.
+
 Run dir ($PATCHFM_RUNS_ROOT/<run_name>):
   progress.png            training curves, redrawn at every eval
   val/latest.png          forecasts for the same val windows at every eval (val/step_NNNNNN.png keeps each one)
   train.log, history.csv  everything printed and every logged metric, across sessions
   last/                   model + train_state.pt (optimizer, scheduler, step, RNG) for resuming
   best/                   lowest val loss; snapshots/step_NNNNNN/: model-only copies
+  val_set.npz             the fixed val windows (patchfm.model.windows.save_eval_set)
   config.yaml, run.json, cell_map.parquet, tb/
 """
 
@@ -25,6 +30,7 @@ import json
 import shutil
 import sys
 import time
+from contextlib import nullcontext
 from importlib.metadata import version
 from pathlib import Path
 
@@ -35,11 +41,11 @@ from torch.utils.tensorboard import SummaryWriter
 
 from patchfm import paths
 from patchfm.data.shards import ShardStore, _git_commit
-from patchfm.model.chronos2 import forward, load_model, save_model, to_device
+from patchfm.model.chronos2 import META_FILE, forward, load_model, save_model, to_device
 from patchfm.model.evaluate import evaluate, headline, plot_examples
-from patchfm.model.training import (History, Stopper, deadline, find_last, load_train_state, lr_factor,
-                                    param_groups, plot_progress, save_last)
-from patchfm.model.windows import WindowBatches, eval_windows
+from patchfm.model.training import (EMA, History, Stopper, deadline, find_last, load_train_state, load_yaml,
+                                    lr_factor, param_groups, plot_progress, save_last, shard_changes)
+from patchfm.model.windows import PRENORMALIZED, WindowBatches, eval_windows, load_eval_set, save_eval_set
 
 
 def main() -> int:
@@ -51,10 +57,12 @@ def main() -> int:
     p.add_argument("--set", nargs="+", default=[], metavar="KEY=VALUE", help="config overrides (YAML values)")
     p.add_argument("--stop-at", metavar="HH:MM", help="save and exit at this local time")
     p.add_argument("--max-hours", type=float, help="save and exit after this many hours")
+    p.add_argument("--allow-shard-change", action="store_true",
+                   help="resume even though the shards were rebuilt since the run started")
     args = p.parse_args()
-    overrides = {k: yaml.safe_load(v) for k, v in (s.split("=", 1) for s in args.set)}
+    overrides = {k: load_yaml(v) for k, v in (s.split("=", 1) for s in args.set)}
 
-    cfg = {**yaml.safe_load(Path(args.config).read_text()), **overrides}
+    cfg = {**load_yaml(Path(args.config).read_text()), **overrides}
     if args.resume is None:
         run_dir = paths.runs_root() / cfg["run_name"]
         if run_dir.exists():
@@ -64,8 +72,23 @@ def main() -> int:
         if args.resume and not run_dir.is_dir():
             p.error(f"no run at {run_dir}")
         if (run_dir / "config.yaml").exists():
-            cfg = {**yaml.safe_load((run_dir / "config.yaml").read_text()), **overrides}
+            cfg = {**load_yaml((run_dir / "config.yaml").read_text()), **overrides}
     ckpt = find_last(run_dir) if run_dir.exists() else None
+    loss_space = cfg.get("loss_space", "arcsinh")
+    if loss_space == "linear" and cfg["norm"] not in PRENORMALIZED:
+        p.error(f"loss_space linear needs norm {' or '.join(PRENORMALIZED)}: with instance norm the forecasts "
+                "are in mV/pA, not shared units")
+    shards = paths.shards_root() / cfg["shards"]
+    store = ShardStore(shards)
+    changes = []
+    if ckpt:
+        ck_meta = json.loads((ckpt / META_FILE).read_text())
+        run_info = json.loads((run_dir / "run.json").read_text())
+        changes = shard_changes(run_info, ck_meta.get("norm_stats"), store.manifest)
+        if changes and not args.allow_shard_change:
+            p.error(f"the shards at {shards} changed since {run_dir.name} started:\n  " + "\n  ".join(changes)
+                    + "\nStart a new run, or pass --allow-shard-change to continue this one on the new build "
+                      "(it keeps its norm stats and val set).")
     (run_dir / "val").mkdir(parents=True, exist_ok=True)
 
     def log(msg: str) -> None:
@@ -73,25 +96,30 @@ def main() -> int:
         with open(run_dir / "train.log", "a", encoding="utf-8") as f:
             f.write(msg + "\n")
 
-    shards = paths.shards_root() / cfg["shards"]
-    store = ShardStore(shards)
     C, H, bs, accum = cfg["context_len"], cfg["horizon"], cfg["batch_size"], cfg["grad_accum"]
     torch.manual_seed(cfg["seed"])
     torch.backends.cuda.matmul.fp32_precision = "tf32"
     model, meta = load_model(ckpt or cfg["model"], cfg["norm"])
+    # Norm stats belong to the model: a checkpoint keeps the ones it was trained with, else this build's.
+    meta.setdefault("norm_stats", store.manifest["norm_stats"])
+    store.norm_stats = meta["norm_stats"]
     meta.update(base_model=cfg["model"], shards_version=store.manifest["version"], context_len=C, horizon=H,
-                clamp_modes=cfg["clamp_modes"], run=str(run_dir))
+                clamp_modes=cfg["clamp_modes"], loss_space=loss_space, ema_decay=cfg.get("ema_decay", 0), run=str(run_dir))
     model.train()
     opt = torch.optim.AdamW(param_groups(model, cfg["weight_decay"]), lr=cfg["lr"], fused=True)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_factor(cfg))
-    step, best = 0, float("inf")
+    ema = EMA(model, cfg["ema_decay"]) if cfg.get("ema_decay") else None
+    weights = "ema" if ema else "raw"   # which weights best/ and snapshots/ hold
+    step, best, ema_started = 0, float("inf"), False
     if ckpt:
-        st = load_train_state(ckpt, opt, sched)
+        st = load_train_state(ckpt, opt, sched, ema)
         step, best = st["step"], st["best_val_loss"]
+        ema_started = ema is not None and "ema" not in st
     else:
         store.cells[["cell_uid", "cell_idx"]].to_parquet(run_dir / "cell_map.parquet", index=False)
         run_info = {"created": time.strftime("%Y-%m-%dT%H:%M:%S"), "git_commit": _git_commit(),
                     "shards": str(shards), "shards_created": store.manifest["created"],
+                    "shards_dandisets": sorted(d["id"] for d in store.manifest["dandisets"]),
                     "shards_git_commit": store.manifest["git_commit"], "torch": torch.__version__,
                     "chronos_forecasting": version("chronos-forecasting"), "gpu": torch.cuda.get_device_name(0)}
         (run_dir / "run.json").write_text(json.dumps(run_info, indent=1))
@@ -104,28 +132,54 @@ def main() -> int:
         f"{run_dir}\n{meta['base_model']} ({sum(p.numel() for p in model.parameters()) / 1e6:.0f}M), norm {cfg['norm']}, "
         f"context {C}, horizon {H}, batch {bs}x{accum}, {cfg['max_steps']} steps"
         + (f"; stopping at {until:%a %H:%M}" if until else ""))
+    if changes:
+        log("WARNING: continuing on rebuilt shards (--allow-shard-change):\n  " + "\n  ".join(changes))
+        run_info.setdefault("shard_changes", []).append({"step": step, "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                                         "changes": changes})
+        run_info.update(shards_created=store.manifest["created"],
+                        shards_dandisets=sorted(d["id"] for d in store.manifest["dandisets"]))
+        (run_dir / "run.json").write_text(json.dumps(run_info, indent=1))
+    if ema_started:
+        log(f"EMA of the weights (decay {ema.decay}) starts here, from the step-{step} weights")
 
     workers = cfg["workers"]
     data = DataLoader(
         WindowBatches(shards, batch_size=bs, context_len=C, horizon=H, norm=cfg["norm"], seed=[cfg["seed"], step],
-                      clamp_modes=cfg["clamp_modes"]),
+                      clamp_modes=cfg["clamp_modes"], norm_stats=meta["norm_stats"]),
         batch_size=None, num_workers=workers, pin_memory=True, persistent_workers=workers > 0,
         prefetch_factor=4 if workers else None)
-    val_w, val_r = eval_windows(store, cfg["eval_windows"], C + H, split="val", clamp_modes=cfg["clamp_modes"],
-                                seed=cfg["eval_seed"])
+    val_path = run_dir / "val_set.npz"
+    if val_path.exists():
+        val_w, val_r = load_eval_set(val_path, store)
+        if val_w.shape[1] < C + H:
+            p.error(f"{val_path} holds {val_w.shape[1]}-sample windows; context + horizon is now {C + H}")
+    else:
+        val_w, val_r = eval_windows(store, cfg["eval_windows"], C + H, split="val", clamp_modes=cfg["clamp_modes"],
+                                    seed=cfg["eval_seed"])
+        save_eval_set(val_path, store, val_w, val_r)
     writer = SummaryWriter(run_dir / "tb", purge_step=step + 1 if ckpt else 0)
 
+    def averaged():
+        """The model with its EMA weights inside the block (or as is, without EMA)."""
+        return ema.applied(model) if ema else nullcontext(model)
+
     def run_eval() -> dict:
-        df, extra = evaluate(model, cfg["norm"], store, val_w, val_r, C, H, batch_size=bs)
+        """Val metrics of the EMA weights; with eval_raw, also loss and CRPS of the raw weights."""
+        raw = {}
+        if ema and cfg.get("eval_raw", True):
+            df, extra = evaluate(model, cfg["norm"], store, val_w, val_r, C, H, batch_size=bs, loss_space=loss_space)
+            raw = {f"raw_{k}": v for k, v in headline(df, extra["loss"]).items() if k in ("loss", "cc_crps")}
+        with averaged():
+            df, extra = evaluate(model, cfg["norm"], store, val_w, val_r, C, H, batch_size=bs, loss_space=loss_space)
         head = headline(df, extra["loss"])
-        for k, v in head.items():
+        for k, v in {**head, **raw}.items():
             writer.add_scalar(f"val/{k}", v, step)
-        history.add("val", step, **head)
+        history.add("val", step, **head, **raw)
         png = run_dir / "val" / f"step_{step:06d}.png"
-        plot_examples(extra["examples"], store, C, png, f"{run_dir.name} step {step}")
+        plot_examples(extra["examples"], store, C, png, f"{run_dir.name} step {step}" + (" (EMA weights)" if ema else ""))
         shutil.copyfile(png, run_dir / "val" / "latest.png")
-        plot_progress(history.frame(), run_dir / "progress.png", run_dir.name)
-        log(f"[{step}] val " + " ".join(f"{k} {v:.4g}" for k, v in head.items()))
+        plot_progress(history.frame(), run_dir / "progress.png", run_dir.name, cfg["grad_clip"])
+        log(f"[{step}] val " + " ".join(f"{k} {v:.4g}" for k, v in {**head, **raw}.items()))
         return head
 
     saved_step = step
@@ -134,7 +188,7 @@ def main() -> int:
     def checkpoint() -> None:
         nonlocal saved_step, last_save
         t = time.time()
-        save_last(model, opt, sched, step, best, run_dir, meta, H)
+        save_last(model, opt, sched, step, best, run_dir, meta, H, ema)
         saved_step, last_save = step, time.time()
         log(f"[{step}] saved last/ ({last_save - t:.0f} s)")
 
@@ -151,13 +205,15 @@ def main() -> int:
             for _ in range(accum):
                 b = to_device(next(it), "cuda")
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    loss, _ = forward(model, b)
+                    loss, _ = forward(model, b, loss_space)
                 (loss / accum).backward()
                 loss_sum += loss.detach()
                 n_micro += 1
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])
             if torch.isfinite(gn):
                 opt.step()
+                if ema:
+                    ema.update(model)
                 bad_steps = 0
             else:
                 bad_steps += 1
@@ -189,9 +245,12 @@ def main() -> int:
                 head = run_eval()
                 if head["loss"] < best:
                     best = head["loss"]
-                    save_model(model, run_dir / "best", {**meta, "step": step, "val": head}, H)
+                    with averaged():
+                        save_model(model, run_dir / "best", {**meta, "step": step, "val": head, "weights": weights}, H)
             if step % cfg["snapshot_every"] == 0:
-                save_model(model, run_dir / "snapshots" / f"step_{step:06d}", {**meta, "step": step}, H)
+                with averaged():
+                    save_model(model, run_dir / "snapshots" / f"step_{step:06d}",
+                               {**meta, "step": step, "weights": weights}, H)
             if time.time() - last_save >= cfg["save_every_minutes"] * 60 or step == cfg["max_steps"]:
                 checkpoint()
             paused += time.time() - t0
@@ -208,7 +267,7 @@ def main() -> int:
         log(f"[{step}] {type(e).__name__} after the stop request; dropping the step in progress")
     if saved_step != step:
         checkpoint()
-    plot_progress(history.frame(), run_dir / "progress.png", run_dir.name)
+    plot_progress(history.frame(), run_dir / "progress.png", run_dir.name, cfg["grad_clip"])
     writer.close()
     log(f"=== {time.strftime('%Y-%m-%d %H:%M')} stopped at step {step}/{cfg['max_steps']} ({reason}); best val loss {best:.4f}"
         + (f"\nresume: uv run python scripts/train.py --resume {run_dir}" if step < cfg["max_steps"] else ""))

@@ -89,13 +89,27 @@ def spike_mask(starts: np.ndarray, ends: np.ndarray, n: int, pad: int) -> np.nda
     return m
 
 
+def peak_shortfall(target: np.ndarray, pred: np.ndarray, starts: np.ndarray, ends: np.ndarray, pad: int) -> float:
+    """Mean over true spikes of (true peak - highest prediction within pad samples of the spike), in
+    the trace's units. Positive when the forecast undershoots. NaN without spikes.
+
+    Unlike spike detection on the forecast, this moves before the forecast crosses threshold.
+    """
+    if starts.size == 0:
+        return float("nan")
+    gaps = [target[a:b].max() - pred[max(0, a - pad):b + pad].max() for a, b in zip(starts, ends)]
+    return float(np.mean(gaps))
+
+
 def window_metrics(target: np.ndarray, q_preds: np.ndarray, quantiles: np.ndarray, clamp_modes: np.ndarray,
                    rate_hz: float, *, spike_threshold_mV: float = -20.0, spike_window_ms: float = 2.0,
-                   delta_ms: float = 2.0) -> pd.DataFrame:
+                   delta_ms: float = 2.0, early_ms: float = 20.0) -> pd.DataFrame:
     """One row per window. target [n, H] and q_preds [n, Q, H] in physical units.
 
     Spike metrics, and an RMSE that excludes true spikes padded by spike_window_ms on each
-    side, are computed only for CC/I0 windows.
+    side, are computed only for CC/I0 windows. The *_early spike metrics cover the first
+    early_ms of the horizon, where spike timing still follows from the context, so a median
+    forecast can contain spikes; over the whole horizon it smears them out.
     """
     quantiles = np.asarray(quantiles, np.float32)
     level = {q: int(np.argmin(np.abs(quantiles - q))) for q in (0.1, 0.5, 0.9)}
@@ -109,22 +123,26 @@ def window_metrics(target: np.ndarray, q_preds: np.ndarray, quantiles: np.ndarra
     if has_band:
         lo, hi = q_preds[:, level[0.1]], q_preds[:, level[0.9]]
         out["coverage_80"] = ((target >= lo) & (target <= hi)).mean(axis=1)
+        # 0.1 each when calibrated: both high means bands too narrow, one high means a biased forecast
+        out["below_q10"] = (target < lo).mean(axis=1)
+        out["above_q90"] = (target > hi).mean(axis=1)
     n, h = target.shape
     half = int(round(spike_window_ms * 1e-3 * rate_hz))
-    rmse_sub = np.full(n, np.nan)
-    n_true = np.full(n, np.nan)
-    n_pred = np.full(n, np.nan)
-    gamma = np.full(n, np.nan)
+    early = min(h, int(round(early_ms * 1e-3 * rate_hz)))
+    cols = {c: np.full(n, np.nan) for c in ("rmse_subthreshold", "n_spikes_true", "n_spikes_pred", "gamma",
+                                             "gamma_early", "peak_err_early")}
     for i in np.flatnonzero(np.isin(clamp_modes, ["CC", "I0"])):
         st, st_end = spike_excursions(target[i], rate_hz, spike_threshold_mV)
         sp = detect_spikes(med[i], rate_hz, spike_threshold_mV)
         keep = ~spike_mask(st, st_end, h, half)
         if keep.any():
-            rmse_sub[i] = np.sqrt(((med[i, keep] - target[i, keep]) ** 2).mean())
-        n_true[i], n_pred[i] = st.size, sp.size
-        gamma[i] = coincidence_factor(st, sp, h, rate_hz, delta_ms)
-    out["rmse_subthreshold"] = rmse_sub
-    out["n_spikes_true"] = n_true
-    out["n_spikes_pred"] = n_pred
-    out["gamma"] = gamma
+            cols["rmse_subthreshold"][i] = np.sqrt(((med[i, keep] - target[i, keep]) ** 2).mean())
+        cols["n_spikes_true"][i], cols["n_spikes_pred"][i] = st.size, sp.size
+        cols["gamma"][i] = coincidence_factor(st, sp, h, rate_hz, delta_ms)
+        est, est_end = spike_excursions(target[i, :early], rate_hz, spike_threshold_mV)
+        esp = detect_spikes(med[i, :early], rate_hz, spike_threshold_mV)
+        cols["gamma_early"][i] = coincidence_factor(est, esp, early, rate_hz, delta_ms)
+        cols["peak_err_early"][i] = peak_shortfall(target[i], med[i], est, est_end, half)
+    for c, v in cols.items():
+        out[c] = v
     return out

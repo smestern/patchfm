@@ -3,7 +3,10 @@
 import numpy as np
 
 from patchfm.data.shards import ShardStore
-from patchfm.model.windows import RESP, STIM, WindowBatches, chronos2_batch, eval_windows, prepare, to_physical
+import pytest
+
+from patchfm.model.windows import (RESP, STIM, WindowBatches, anchors, chronos2_batch, eval_windows, load_eval_set,
+                                   prepare, save_eval_set, to_physical)
 
 C, H = 2048, 1024
 
@@ -59,3 +62,65 @@ def test_training_batches_exclude_heldout(pilot_shards):
     resumed = next(iter(WindowBatches(pilot_shards, batch_size=8, context_len=C, horizon=H, norm="fixed",
                                       seed=[0, 500], clamp_modes=["CC", "I0"])))
     assert not np.array_equal(resumed["context"], next(iter(ds))["context"])   # resume draws new windows
+
+
+def test_eval_set_survives_a_rebuild(pilot_shards, tmp_path):
+    """Rows are found again by sweep_uid after the sweep table is reordered, as happens when a rebuild
+    adds a dandiset; a sweep that has gone is an error."""
+    store = ShardStore(pilot_shards)
+    w, rows = eval_windows(store, 12, 3_000, split="train", seed=2)
+    save_eval_set(tmp_path / "val_set.npz", store, w, rows)
+    w2, rows2 = load_eval_set(tmp_path / "val_set.npz", store)
+    np.testing.assert_array_equal(w2, w)
+    np.testing.assert_array_equal(rows2, rows)
+    rebuilt = ShardStore(pilot_shards)
+    rebuilt.sweeps = rebuilt.sweeps.iloc[::-1].reset_index(drop=True)
+    _, rows3 = load_eval_set(tmp_path / "val_set.npz", rebuilt)
+    np.testing.assert_array_equal(rebuilt.sweeps.sweep_uid.to_numpy()[rows3], store.sweeps.sweep_uid.to_numpy()[rows])
+    rebuilt.sweeps = rebuilt.sweeps[~rebuilt.sweeps.sweep_uid.isin(store.sweeps.sweep_uid.iloc[rows[:1]])]
+    with pytest.raises(ValueError, match="no longer in"):
+        load_eval_set(tmp_path / "val_set.npz", rebuilt)
+
+
+def test_norm_stats_override(pilot_shards):
+    """Pinned stats (a checkpoint's) replace the manifest's, in the store and in the training workers."""
+    store = ShardStore(pilot_shards)
+    pinned = {m: {c: {"mean": st["mean"] + 1.0, "std": st["std"] * 2} for c, st in d.items()}
+              for m, d in store.manifest["norm_stats"].items()}
+    cc = pinned["CC"]["response"]
+    w, rows = store.sample_windows(np.random.default_rng(3), 4, 2_000, clamp_modes=["CC"])
+    x = prepare(ShardStore(pilot_shards, pinned), w, rows, "fixed")
+    np.testing.assert_allclose(x[..., RESP], (w[..., RESP] - cc["mean"]) / cc["std"], rtol=1e-5, atol=1e-6)
+    C2, H2 = 1_008, 992
+    b = next(iter(WindowBatches(pilot_shards, batch_size=4, context_len=C2, horizon=H2, norm="fixed", seed=[0],
+                                clamp_modes=["CC"], norm_stats=pinned)))
+    again = WindowBatches(pilot_shards, batch_size=4, context_len=C2, horizon=H2, norm="fixed", seed=[0],
+                          clamp_modes=["CC"])
+    a = next(iter(again))                                   # same seed, same windows, manifest stats
+    np.testing.assert_array_equal(a["rows"], b["rows"])
+    mv = a["context"][RESP::2] * store.manifest["norm_stats"]["CC"]["response"]["std"] \
+        + store.manifest["norm_stats"]["CC"]["response"]["mean"]
+    np.testing.assert_allclose(b["context"][RESP::2], (mv - cc["mean"]) / cc["std"], rtol=1e-4, atol=1e-4)
+
+
+def test_anchored_norm(pilot_shards):
+    """Response relative to its last context value (so it starts at 0), stimulus as with "fixed"."""
+    store = ShardStore(pilot_shards)
+    w, rows = store.sample_windows(np.random.default_rng(4), 8, C + H, clamp_modes=["CC"])
+    x = prepare(store, w, rows, "anchored", C)
+    fixed = prepare(store, w, rows, "fixed")
+    _, std = store.norm_params(rows)
+    np.testing.assert_allclose(x[:, C - 1, RESP], 0.0, atol=1e-6)
+    np.testing.assert_allclose(x[..., RESP], (w[..., RESP] - w[:, C - 1:C, RESP]) / std[:, None, RESP], rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(x[..., STIM], fixed[..., STIM])
+    a = anchors(w, C)
+    np.testing.assert_allclose(to_physical(store, x[..., RESP], rows, "anchored", anchor=a), w[..., RESP], atol=1e-3)
+    q = np.repeat(x[:, None, C:, RESP], 3, axis=1)                  # [n, Q, H] like quantile output
+    np.testing.assert_allclose(to_physical(store, q, rows, "anchored", anchor=a)[:, 2], w[:, C:, RESP], atol=1e-3)
+    with pytest.raises(ValueError, match="anchors"):
+        prepare(store, w, rows, "anchored")                         # no context_len, so no anchor
+    with pytest.raises(ValueError, match="anchors"):
+        to_physical(store, q, rows, "anchored")
+    b = next(iter(WindowBatches(pilot_shards, batch_size=4, context_len=C, horizon=H, norm="anchored", seed=[0],
+                                clamp_modes=["CC"])))
+    np.testing.assert_allclose(b["context"][RESP::2, -1], 0.0, atol=1e-6)

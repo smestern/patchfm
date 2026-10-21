@@ -11,35 +11,60 @@ Chronos-2's own scaling divides each row by its context std: a CC stimulus that 
 before a step gets scale 1e-5, and a quiet baseline turns the spikes that follow into
 ~500-sigma values. It also discards absolute Vm. norm="instance" feeds mV/pA and keeps
 Chronos-2's scaling, for comparison with the stock model.
+
+norm="anchored" is "fixed" with the response measured from its last context value,
+(v - v[C-1]) / std, so every forecast starts from 0 and the model never sees absolute Vm.
+With "fixed", forecasts were pulled toward the train-split mean (-60.8 mV): +0.1 to +0.6 mV
+too high when starting below -61 mV and too low above -55 mV, already in the first ms
+(c2_ft_v3), which left quiet traces below the 10% quantile 38% of the time.
 """
 
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import torch
 
 from patchfm.data.shards import ShardStore
 
 STIM, RESP = 0, 1
 PATCH = 16  # Chronos-2 input/output patch size
-NORMS = ("fixed", "instance")
+NORMS = ("fixed", "anchored", "instance")
+PRENORMALIZED = ("fixed", "anchored")   # normalized here, with Chronos-2's own scaling off (chronos2.FixedNorm)
 
 
-def prepare(store: ShardStore, windows: np.ndarray, rows: np.ndarray, norm: str) -> np.ndarray:
-    """Windows [n, L, 2] in mV/pA -> model input values."""
-    if norm == "instance":
-        return windows.astype(np.float32, copy=False)
-    if norm != "fixed":
+def anchors(windows: np.ndarray, context_len: int) -> np.ndarray:
+    """The response's last context value per window [n]: the zero of norm "anchored"."""
+    return windows[:, context_len - 1, RESP].astype(np.float32)
+
+
+def _loc_scale(store: ShardStore, rows: np.ndarray, norm: str, anchor: np.ndarray | None):
+    if norm not in PRENORMALIZED:
         raise ValueError(f"norm must be one of {NORMS}, got {norm!r}")
     mean, std = store.norm_params(rows)
+    if norm == "anchored":
+        if anchor is None:
+            raise ValueError('norm "anchored" needs the anchors (last context value of each response)')
+        mean[:, RESP] = anchor
+    return mean, std
+
+
+def prepare(store: ShardStore, windows: np.ndarray, rows: np.ndarray, norm: str,
+            context_len: int | None = None) -> np.ndarray:
+    """Windows [n, L, 2] in mV/pA -> model input values. "anchored" needs context_len."""
+    if norm == "instance":
+        return windows.astype(np.float32, copy=False)
+    anchor = anchors(windows, context_len) if norm == "anchored" and context_len else None
+    mean, std = _loc_scale(store, rows, norm, anchor)
     return (windows - mean[:, None]) / std[:, None]
 
 
-def to_physical(store: ShardStore, x: np.ndarray, rows: np.ndarray, norm: str, channel: int = RESP) -> np.ndarray:
-    """One channel in model units, [n, ...] -> mV/pA."""
+def to_physical(store: ShardStore, x: np.ndarray, rows: np.ndarray, norm: str, channel: int = RESP,
+                anchor: np.ndarray | None = None) -> np.ndarray:
+    """One channel in model units, [n, ...] -> mV/pA. "anchored" needs the windows' anchors."""
     if norm == "instance":
         return x
-    mean, std = store.norm_params(rows)
+    mean, std = _loc_scale(store, rows, norm, anchor)
     shape = (-1,) + (1,) * (x.ndim - 1)
     return x * std[:, channel].reshape(shape) + mean[:, channel].reshape(shape)
 
@@ -87,18 +112,39 @@ def eval_windows(store: ShardStore, n: int, length: int, *, split="val", clamp_m
     return np.concatenate(ws), np.concatenate(rs)
 
 
+def save_eval_set(path, store: ShardStore, windows: np.ndarray, rows: np.ndarray) -> None:
+    """Freeze an evaluation set: the windows themselves, plus sweep_uid to find their rows again.
+
+    eval_windows depends on everything in the store (it splits windows across dandisets), so a
+    rebuild that adds data would otherwise swap the val set mid-run.
+    """
+    np.savez(path, windows=windows.astype(np.float32, copy=False), rows=rows,
+             sweep_uid=store.sweeps["sweep_uid"].to_numpy()[rows].astype(str))
+
+
+def load_eval_set(path, store: ShardStore) -> tuple[np.ndarray, np.ndarray]:
+    """(windows, rows) saved by save_eval_set, with rows looked up again by sweep_uid in this store."""
+    with np.load(path) as f:
+        windows, uids = f["windows"], f["sweep_uid"]
+    rows = pd.Index(store.sweeps["sweep_uid"]).get_indexer(uids)
+    if (rows < 0).any():
+        raise ValueError(f"{path}: {(rows < 0).sum()} of {rows.size} sweeps are no longer in {store.root}, "
+                         f"e.g. {uids[rows < 0][0]}")
+    return windows, rows
+
+
 class WindowBatches(torch.utils.data.IterableDataset):
     """Endless random batches (sampled uniformly over recorded time) for training.
 
     Each DataLoader worker opens its own ShardStore (memmaps don't survive Windows spawn) and
     draws from its own rng, seeded by (seed..., worker id); pass the resume step in `seed`
-    so a resumed run doesn't replay the same windows.
+    so a resumed run doesn't replay the same windows. norm_stats overrides the manifest's (ShardStore).
     """
 
     def __init__(self, root, *, batch_size: int, context_len: int, horizon: int, norm: str,
-                 seed, split="train", clamp_modes=None, heldout: bool | None = False):
+                 seed, split="train", clamp_modes=None, heldout: bool | None = False, norm_stats: dict | None = None):
         super().__init__()
-        self.root, self.batch_size, self.norm = root, batch_size, norm
+        self.root, self.batch_size, self.norm, self.norm_stats = root, batch_size, norm, norm_stats
         self.context_len, self.horizon = context_len, horizon
         self.seed = [int(s) for s in np.atleast_1d(seed)]
         self.split, self.clamp_modes, self.heldout = split, clamp_modes, heldout
@@ -106,11 +152,11 @@ class WindowBatches(torch.utils.data.IterableDataset):
     def __iter__(self):
         info = torch.utils.data.get_worker_info()
         rng = np.random.default_rng([*self.seed, info.id if info else 0])
-        store = ShardStore(self.root)
+        store = ShardStore(self.root, self.norm_stats)
         length = self.context_len + self.horizon
         while True:
             w, rows = store.sample_windows(rng, self.batch_size, length, split=self.split,
                                            clamp_modes=self.clamp_modes, heldout=self.heldout)
-            batch = chronos2_batch(prepare(store, w, rows, self.norm), self.context_len, self.horizon)
+            batch = chronos2_batch(prepare(store, w, rows, self.norm, self.context_len), self.context_len, self.horizon)
             batch["rows"] = rows
             yield batch

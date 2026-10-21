@@ -12,21 +12,21 @@ import torch
 from patchfm.data.shards import ShardStore
 from patchfm.model.chronos2 import forward, quantile_levels, to_device
 from patchfm.model.metrics import window_metrics
-from patchfm.model.windows import RESP, STIM, chronos2_batch, prepare, to_physical
+from patchfm.model.windows import RESP, STIM, anchors, chronos2_batch, prepare, to_physical
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 META_COLUMNS = ("dandiset_id", "clamp_mode", "stim_family", "cell_idx", "split")
-SUMMARY_METRICS = ("crps", "mae_median", "rmse_median", "rmse_subthreshold", "coverage_80",
-                   "n_spikes_true", "n_spikes_pred", "gamma")
+SUMMARY_METRICS = ("crps", "mae_median", "rmse_median", "rmse_subthreshold", "coverage_80", "below_q10", "above_q90",
+                   "n_spikes_true", "n_spikes_pred", "gamma", "gamma_early", "peak_err_early")
 
 
 @torch.no_grad()
 def evaluate(model, norm: str, store: ShardStore, windows: np.ndarray, rows: np.ndarray, context_len: int,
              horizon: int, *, batch_size: int = 16, n_examples: int = 8, spike_threshold_mV: float = -20.0,
-             device="cuda") -> tuple[pd.DataFrame, dict]:
-    """Model and persistence metrics per window, plus the mean loss and examples to plot.
+             early_ms: float = 20.0, loss_space: str = "arcsinh", device="cuda") -> tuple[pd.DataFrame, dict]:
+    """Model and persistence metrics per window, plus the mean loss (in loss_space) and examples to plot.
 
     windows [n, >= C+H, 2] in mV/pA; each window's first C+H samples are used.
     Persistence repeats the last context value (its CRPS is the MAE).
@@ -41,16 +41,16 @@ def evaluate(model, norm: str, store: ShardStore, windows: np.ndarray, rows: np.
     want = _example_picks(store, windows, rows, context_len, n_examples, spike_threshold_mV)
     for s in range(0, len(rows), batch_size):
         w, r = windows[s:s + batch_size], rows[s:s + batch_size]
-        b = to_device(chronos2_batch(prepare(store, w, r, norm), context_len, horizon), device)
+        b = to_device(chronos2_batch(prepare(store, w, r, norm, context_len), context_len, horizon), device)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=str(device).startswith("cuda")):
-            loss, q = forward(model, b)
-        q = to_physical(store, q.float().cpu().numpy(), r, norm)
+            loss, q = forward(model, b, loss_space)
+        q = to_physical(store, q.float().cpu().numpy(), r, norm, anchor=anchors(w, context_len))
         target = w[:, context_len:, RESP]
         m = window_metrics(target, q, quantiles, modes[s:s + batch_size], store.rate_hz,
-                           spike_threshold_mV=spike_threshold_mV)
+                           spike_threshold_mV=spike_threshold_mV, early_ms=early_ms)
         last = np.repeat(w[:, context_len - 1:context_len, RESP][:, None], horizon, axis=2)
         p = window_metrics(target, last, np.array([0.5], np.float32), modes[s:s + batch_size], store.rate_hz,
-                           spike_threshold_mV=spike_threshold_mV)
+                           spike_threshold_mV=spike_threshold_mV, early_ms=early_ms)
         frames.append(pd.concat([m, p.add_prefix("pers_")], axis=1))
         losses.append(float(loss) * len(r))
         for j in range(len(r)):
@@ -95,7 +95,8 @@ def headline(df: pd.DataFrame, loss: float) -> dict:
     """Scalars for logging: loss plus CC/I0 means (mV)."""
     cc = df[df.clamp_mode.isin(["CC", "I0"])]
     out = {"loss": loss}
-    for c in ("crps", "rmse_median", "rmse_subthreshold", "coverage_80", "gamma", "pers_crps"):
+    for c in ("crps", "rmse_median", "rmse_subthreshold", "coverage_80", "below_q10", "above_q90", "gamma",
+              "gamma_early", "peak_err_early", "pers_crps"):
         if c in cc and cc[c].notna().any():
             out[f"cc_{c}"] = float(cc[c].mean())
     spk = cc[cc.n_spikes_true > 0]

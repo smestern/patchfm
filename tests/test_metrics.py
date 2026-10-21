@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 
 from patchfm.data.shards import ShardStore
-from patchfm.model.metrics import (coincidence_factor, crps, detect_spikes, spike_excursions, spike_mask,
-                                   window_metrics)
+from patchfm.model.metrics import (coincidence_factor, crps, detect_spikes, peak_shortfall, spike_excursions,
+                                   spike_mask, window_metrics)
 from patchfm.model.windows import RESP
 
 
@@ -95,5 +95,31 @@ def test_crps_and_window_metrics(spiking):
     np.testing.assert_allclose(crps(flat, target, np.array([0.5], np.float32)), np.abs(target + 65).mean(axis=1), rtol=1e-5)
     m = window_metrics(target, perfect, q, np.array(["CC", "CC"]), rate)
     assert (m.crps == 0).all() and (m.rmse_median == 0).all() and (m.coverage_80 == 1).all()
+    assert (m.below_q10 == 0).all() and (m.above_q90 == 0).all()
+    low = window_metrics(target, np.full_like(perfect, -200.0), q, np.array(["CC", "CC"]), rate)   # far too low
+    assert (low.above_q90 == 1).all() and (low.below_q10 == 0).all() and (low.coverage_80 == 0).all()
     assert (m.n_spikes_true == m.n_spikes_pred).all()
     assert ((m.gamma == 1) | m.gamma.isna()).all()
+
+
+def test_early_spike_metrics(spiking):
+    """A horizon that starts just before a real spike, so the first 20 ms contain it."""
+    v, rate = spiking
+    on, off = spike_excursions(v, rate)
+    start = on[0] - int(2e-3 * rate)
+    if start < 0 or start + 8_192 > v.size:
+        pytest.skip("first spike too close to the sweep edge")
+    target = v[None, start:start + 8_192].astype(np.float32)
+    q = np.array([0.1, 0.5, 0.9], np.float32)
+    perfect = np.repeat(target[:, None], 3, axis=1)
+    m = window_metrics(target, perfect, q, np.array(["CC"]), rate)
+    assert m.gamma_early[0] == pytest.approx(1.0) and m.peak_err_early[0] == pytest.approx(0.0)
+    m = window_metrics(target, np.full_like(perfect, -65.0), q, np.array(["CC"]), rate)
+    e_on, e_off = spike_excursions(target[0, :int(20e-3 * rate)], rate)
+    peaks = [target[0, a:b].max() for a, b in zip(e_on, e_off)]
+    assert m.gamma_early[0] == 0.0 and m.peak_err_early[0] == pytest.approx(np.mean(peaks) + 65.0, rel=1e-5)
+    # a forecast 1 ms late still reaches the peak within the +/-2 ms pad; one that is 10 mV short does not
+    pad = int(2e-3 * rate)
+    assert peak_shortfall(target[0], np.roll(target[0], int(1e-3 * rate)), e_on, e_off, pad) == pytest.approx(0.0)
+    assert peak_shortfall(target[0], target[0] - 10, e_on, e_off, pad) == pytest.approx(10.0)
+    assert np.isnan(peak_shortfall(target[0], target[0], e_on[:0], e_off[:0], pad))

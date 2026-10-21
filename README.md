@@ -85,27 +85,34 @@ Runs and eval reports go to `PATCHFM_RUNS_ROOT`, which defaults to `<data root>/
 
 - **Backbone:** [amazon/chronos-2](https://huggingface.co/amazon/chronos-2) is a 120M encoder-only model, Apache-2.0. [autogluon/chronos-2-small](https://huggingface.co/autogluon/chronos-2-small) (28M) is for smoke runs. We call `Chronos2Model.forward` directly from our own loop (`scripts/train.py`), because `Chronos2Pipeline.fit` needs in-memory series.
 - **Task:** each window is one Chronos-2 *group* of two rows. The stimulus row is a known covariate, with its future given. The response row is the target. The model forecasts the response over the horizon from the past stimulus and response plus the future stimulus. The default context and horizon are 4096 + 4096 samples (164 + 164 ms). The model returns quantile forecasts.
-- **Normalization (`norm`):** Chronos-2 scales each row by its context std. A CC stimulus that is zero before a step gets scale 1e-5, so the step that follows is multiplied by 1e5, and a quiet baseline does the same to the spikes that follow. `norm: fixed` instead normalizes with the manifest's train-split stats per clamp mode and keeps absolute Vm. `norm: instance` is the stock scaling. The norm in use is saved in each checkpoint's `patchfm.json`.
+- **Normalization (`norm`):** Chronos-2 scales each row by its context std. A CC stimulus that is zero before a step gets scale 1e-5, so the step that follows is multiplied by 1e5, and a quiet baseline does the same to the spikes that follow. `norm: fixed` instead normalizes with the manifest's train-split stats per clamp mode and keeps absolute Vm. `norm: anchored` is `fixed` with the response measured from its last context value, so each forecast starts at 0 and the model never sees absolute Vm. With `fixed`, forecasts were pulled toward the train-split mean (-60.8 mV): starting below -61 mV they came out 0.1-0.6 mV too high, above -55 mV too low, already in the first ms, which put quiet traces below the 10% quantile 38% of the time (val coverage 0.69). `norm: instance` is the stock scaling. The norm in use, and with `fixed` the stats themselves, are saved in each checkpoint's `patchfm.json`. A checkpoint keeps its stats when the shards are rebuilt later, and `evaluate.py` uses them.
+- **Loss (`loss_space`):** Chronos-2 computes its quantile loss after an arcsinh. With the CC stats the arcsinh's slope is 0.2 at a +30 mV spike peak and 0.9 at −70 mV, so a mV of error at a peak costs about 4.5× less than at rest. `loss_space: linear` (the default) computes the same loss on the forecasts after the inverse arcsinh. That is mV / std, so it's proportional to the CRPS we report. The model still sees arcsinh'd inputs, as it was pretrained. `arcsinh` is Chronos-2's own loss, which runs before 2026-10-15 used.
+- **EMA (`ema_decay`):** at a constant LR, val CRPS of single checkpoints moved by about 10% between evals. With `ema_decay` > 0, an exponential moving average of the weights (0.999 averages about the last 1000 steps) is what the val evals score and what `best/` and `snapshots/` hold; `last/` keeps the raw weights for resuming, with the average in `train_state.pt`. `eval_raw` also logs val loss and CRPS of the raw weights (the dotted lines in `progress.png`). An existing run picks it up with `--resume --set ema_decay=0.999`; the average then starts from that step's weights. The decay warms up as min(decay, (1 + n) / (10 + n)) after n updates, so a fresh run's average doesn't hold on to the zero-shot weights.
 - **Precision:** training runs in bf16 autocast, but the patch-embedding and quantile-output layers run in fp32. In bf16 they put 0.3–1 mV steps into forecasts of quiet traces.
 - **Memory (Windows):** when VRAM runs out the driver spills into system RAM instead of failing, and steps get about 20× slower. `chronos-2` at 32 windows × 8192 samples needs about 28 GiB, so the config uses a micro-batch of 16 with `grad_accum: 2`. `train.py` warns if peak memory goes above 85%.
 - **Evaluation:** a fixed window set is drawn from val, test or held-out sweeps, split evenly across dandisets. Metrics are in mV:
   - quantile CRPS;
   - RMSE of the median, both overall and with spikes masked out;
-  - 10–90% coverage;
+  - 10–90% coverage, and the share below the 10% and above the 90% quantile (0.1 each when calibrated: both high means the bands are too narrow, one high means the forecast is biased);
   - spike count error and the Kistler coincidence factor Γ (±2 ms) on the median forecast;
+  - Γ over the first 20 ms of the horizon (`gamma_early`), and how far the median falls short of the recorded spike peaks there (`peak_err_early`, mV);
   - a persistence baseline.
+
+  Quantile forecasts are per time step. When spike timing is uncertain, even the 90% quantile stays below spike peaks, so over a 164 ms horizon the median has no spikes, and Γ and count error stay poor however good the model is. In the first 20 ms timing still follows from the context, and the early metrics track whether the model forecasts spikes it could know about.
 
   A spike is an excursion above −20 mV that peaks at least 10 mV higher and ends within 5 ms. Both rules are needed: noise around −20 mV and depolarization block (some cells sit above −20 mV for a whole large step) would otherwise count as spikes.
 - **Stopping and resuming:** the run is meant to be trained in sessions. To stop, press Ctrl+C once, create a file named `STOP` in the run dir, or pass `--stop-at HH:MM` / `--max-hours`. Each of these saves `last/` after the current step and exits; pressing Ctrl+C a second time quits without saving. `last/` is also saved every `save_every_minutes` (10), so a crash, a power cut or a closed window loses at most that much. Saves are crash-safe: the new checkpoint is written beside the old one before they're swapped, and resume picks the newest complete copy. `--resume` with no directory continues the config's `run_name`, or starts it if it has no checkpoint yet, so the same command works for every session.
+- **Rebuilt shards:** a run's val windows are saved in `val_set.npz` at its first eval, so they don't change when a rebuild adds a dandiset (`eval_windows` splits windows across dandisets). `--resume` refuses if the shards were rebuilt since the run started and lists what changed: the build time, the dandisets and the norm stats. `--allow-shard-change` continues anyway. Training then draws from the new build, while the model keeps its norm stats and val windows, and the change is recorded in `run.json`.
 - **Human checks:** at every eval (`eval_every: 500`, about 8 min with chronos-2):
   - `val/latest.png` shows forecasts for the same val windows each time;
   - `val/step_*.png` keeps every one, so you can flip through them;
-  - `progress.png` redraws the curves: loss, CRPS vs persistence, RMSE, spike Γ, coverage, LR and throughput.
+  - `progress.png` redraws the curves: loss, CRPS vs persistence, RMSE, grad norm before clipping, spike Γ over the whole horizon and in its first 20 ms (with the peak shortfall), coverage with its misses per side, LR and throughput.
 - **Run directory:**
   - `progress.png`, `val/`, and `train.log` / `history.csv` (both span sessions);
   - `last/` (model, optimizer, scheduler, RNG);
-  - `best/` (lowest val loss);
+  - `best/` (lowest val loss; EMA weights when `ema_decay` > 0);
   - `snapshots/step_*` (model only, every 10k steps);
+  - `val_set.npz` (the fixed val windows);
   - `config.yaml`, `run.json` (provenance), `cell_map.parquet` (cell_uid → cell_idx), `tb/`.
 
 ### Known dataset quirks (found on pilot files)

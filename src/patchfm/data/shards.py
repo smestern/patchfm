@@ -282,9 +282,12 @@ def merge(out_dir: Path, cfg: dict, specs: Iterable[DandisetSpec]) -> dict:
 class ShardStore:
     """Random access to stored sweeps; numpy only (wrap in a torch Dataset later)."""
 
-    def __init__(self, root: Path | str):
+    def __init__(self, root: Path | str, norm_stats: dict | None = None):
+        """norm_stats: use these instead of the manifest's, e.g. the ones a checkpoint was trained with,
+        which a rebuild that adds data would otherwise change under it."""
         self.root = Path(root)
         self.manifest = json.loads((self.root / "manifest.json").read_text())
+        self.norm_stats = norm_stats or self.manifest["norm_stats"]
         self.sweeps = pd.read_parquet(self.root / "sweeps.parquet")
         self.cells = pd.read_parquet(self.root / "cells.parquet")
         self.rate_hz = float(self.manifest["rate_hz"])
@@ -373,7 +376,7 @@ class ShardStore:
 
     def norm_params(self, rows) -> tuple[np.ndarray, np.ndarray]:
         """Per-row (mean, std), each float32 [n, 2], from the train-split stats of each row's clamp mode."""
-        st = self.manifest["norm_stats"]
+        st = self.norm_stats
         modes = self._mode[np.asarray(rows)]
         mean = np.zeros((modes.size, 2), np.float32)
         std = np.ones((modes.size, 2), np.float32)
@@ -384,7 +387,7 @@ class ShardStore:
         return mean, std
 
     def normalize(self, x: np.ndarray, clamp_mode: str) -> np.ndarray:
-        st = self.manifest["norm_stats"][clamp_mode]
+        st = self.norm_stats[clamp_mode]
         mean = np.array([st[c]["mean"] for c in CHANNELS], dtype=np.float32)
         std = np.array([st[c]["std"] for c in CHANNELS], dtype=np.float32)
         return (x - mean) / np.where(std > 0, std, 1.0).astype(np.float32)

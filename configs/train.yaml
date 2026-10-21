@@ -1,20 +1,23 @@
 # Fine-tune Chronos-2 as a stim->response model (scripts/train.py). Output: $PATCHFM_RUNS_ROOT/<run_name>/
-run_name: c2_ft_v1
+run_name: c2_ft_v4
 shards: v1_25k_f16
-model: amazon/chronos-2        # autogluon/chronos-2-small (28M) for smoke runs
-norm: fixed                    # fixed: manifest train stats per clamp mode | instance: Chronos-2's per-row scaling
+model: amazon/chronos-2        # autogluon/chronos-2-small (28M) for smoke runs and A/Bs
+norm: fixed                    # fixed: manifest train stats per clamp mode | anchored: fixed, response relative to its last context value | instance: Chronos-2's per-row scaling
+loss_space: linear             # linear: quantile loss in model input units (mV / std), proportional to CRPS | arcsinh: Chronos-2's own, which squashes spike peaks ~5x
 clamp_modes: [CC, I0]          # VC later
 context_len: 4096              # 164 ms at 25 kHz (pretrained max 8192)
 horizon: 4096                  # response to the next 164 ms of stimulus, in one pass (pretrained max 1024)
 
 batch_size: 16                 # windows per micro-batch; 32 x 8192 samples needs ~28 GiB with chronos-2
 grad_accum: 2                  # effective batch 32 windows
-lr: 5.0e-5
+lr: 1.0e-5                     # peak; 5e-5 diverged with the linear loss (c2_ft_v2); Chronos-2's fit() default for full fine-tuning is 1e-6
 min_lr_frac: 0.1               # cosine decay to lr * min_lr_frac
-warmup_steps: 1000
+warmup_steps: 1000             # from amazon/chronos-2; ~200 when continuing from a fine-tuned checkpoint
 weight_decay: 0.01
 grad_clip: 1.0
 max_steps: 50000               # optimizer steps
+ema_decay: 0.999               # val evals, best/ and snapshots/ use this moving average of the weights (~last 1000 steps); 0 = off
+eval_raw: true                 # with EMA, also log val loss + CRPS of the raw weights (adds ~12 s per eval)
 
 workers: 6
 seed: 0

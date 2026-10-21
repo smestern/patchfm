@@ -23,7 +23,7 @@ from patchfm import paths
 from patchfm.data.shards import ShardStore
 from patchfm.model.chronos2 import load_model
 from patchfm.model.evaluate import evaluate, headline, plot_examples, summarize
-from patchfm.model.windows import NORMS, eval_windows
+from patchfm.model.windows import NORMS, PRENORMALIZED, eval_windows
 
 SPLITS = {  # name -> (split, heldout)
     "val": ("val", None),
@@ -49,8 +49,9 @@ def main() -> int:
     args = p.parse_args()
 
     shards = Path(args.shards) if Path(args.shards).is_dir() else paths.shards_root() / args.shards
-    store = ShardStore(shards)
     model, meta = load_model(args.model, args.norm)
+    # A fine-tuned checkpoint carries the norm stats it was trained with; a later rebuild may differ.
+    store = ShardStore(shards, meta.get("norm_stats") if meta["norm"] in PRENORMALIZED else None)
     tag = re.sub(r"[^\w.-]+", "_", str(args.model).strip("/\\"))[-60:]
     out = Path(args.out) if args.out else paths.runs_root() / "eval" / f"{tag}_{meta['norm']}_C{args.context}_H{args.horizon}_{args.split}"
     out.mkdir(parents=True, exist_ok=True)
@@ -62,7 +63,7 @@ def main() -> int:
     print(f"{len(rows)} {args.split} windows loaded in {time.time() - t0:.0f} s; evaluating {args.model} ({meta['norm']} norm)")
     t0 = time.time()
     df, extra = evaluate(model, meta["norm"], store, w, rows, args.context, args.horizon, batch_size=args.batch,
-                         spike_threshold_mV=args.spike_threshold)
+                         spike_threshold_mV=args.spike_threshold, loss_space=meta.get("loss_space", "arcsinh"))
     print(f"done in {time.time() - t0:.0f} s")
 
     df.to_parquet(out / "metrics.parquet", index=False)
@@ -80,7 +81,9 @@ def main() -> int:
          "Metrics are means over windows in response units (mV for CC/I0). `crps` is the quantile CRPS. "
          "`pers_*` is the persistence baseline (it repeats the last context value; its CRPS is the MAE). "
          "Spike metrics use the median forecast, with spikes counted as upward crossings of "
-         f"{args.spike_threshold:g} mV. `gamma` is the Kistler coincidence factor (+/-2 ms).\n",
+         f"{args.spike_threshold:g} mV. `gamma` is the Kistler coincidence factor (+/-2 ms). `gamma_early` is the "
+         "same over the first 20 ms of the horizon, and `peak_err_early` is how far the median falls short of the "
+         "recorded spike peaks there (mV, within +/-2 ms of each spike).\n",
          "## Headline (CC/I0)\n", "\n".join(f"- {k}: {v:.4g}" for k, v in head.items()), "",
          "## By dandiset and clamp mode\n", summarize(df).round(3).to_markdown(), "",
          "## By stimulus family (>= 10 windows)\n", fam.round(3).to_markdown(), "",

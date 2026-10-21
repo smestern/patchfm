@@ -16,9 +16,10 @@ import torch
 from chronos.chronos2.model import Chronos2Model
 from chronos.chronos_bolt import InstanceNorm
 
-from patchfm.model.windows import NORMS, PATCH, RESP
+from patchfm.model.windows import NORMS, PATCH, PRENORMALIZED, RESP
 
 META_FILE = "patchfm.json"
+LOSS_SPACES = ("arcsinh", "linear")
 
 
 class FixedNorm(InstanceNorm):
@@ -56,7 +57,7 @@ def load_model(name_or_path, norm: str | None = None, device="cuda") -> tuple[Ch
     if norm not in NORMS:
         raise ValueError(f"norm must be one of {NORMS}, got {norm!r}")
     model = Chronos2Model.from_pretrained(name_or_path, attn_implementation="sdpa")
-    if norm == "fixed":
+    if norm in PRENORMALIZED:
         model.instance_norm = FixedNorm(use_arcsinh=model.chronos_config.use_arcsinh)
     _run_in_fp32(model.input_patch_embedding)
     _run_in_fp32(model.output_patch_embedding)
@@ -86,16 +87,36 @@ def to_device(batch: dict, device) -> dict:
     return out
 
 
-def forward(model: Chronos2Model, batch: dict) -> tuple[torch.Tensor | None, torch.Tensor]:
+def quantile_loss(q_preds: torch.Tensor, target: torch.Tensor, quantiles: torch.Tensor) -> torch.Tensor:
+    """Chronos-2's quantile loss: per row, 2x pinball averaged over the horizon and summed over
+    quantile levels; mean over rows. q_preds [n, Q, H], target [n, H]; NaN targets are masked."""
+    mask = torch.isfinite(target)[:, None]
+    target = torch.where(mask, target[:, None], 0.0)
+    q = quantiles.to(q_preds)[None, :, None]
+    pinball = 2 * torch.abs((target - q_preds) * ((target <= q_preds).to(q_preds) - q))
+    return (pinball * mask).mean(dim=-1).sum(dim=-1).mean()
+
+
+def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh") -> tuple[torch.Tensor | None, torch.Tensor]:
     """(loss over target rows, response quantiles [n, Q, H] in model input units).
 
-    Chronos2Model averages its loss over every row, including the known-covariate rows that
-    contribute zero, so we rescale it to a mean over target rows: per row, the mean over the
-    horizon summed over quantile levels, as in Chronos-2.
+    loss_space "arcsinh" is Chronos2Model's own loss, which it computes after its arcsinh. It
+    averages over every row, including the known-covariate rows that contribute zero, so we
+    rescale it to a mean over target rows. "linear" is the same loss on the forecasts in model
+    input units, i.e. after the inverse arcsinh. With norm "fixed" that is mV / std, so the loss
+    is proportional to the CRPS we report, and spikes aren't compressed: with the CC stats,
+    arcsinh's slope is 0.2 at a +30 mV peak and 0.9 at -70 mV.
     """
+    if loss_space not in LOSS_SPACES:
+        raise ValueError(f"loss_space must be one of {LOSS_SPACES}, got {loss_space!r}")
+    target = batch.get("future_target")
+    if loss_space == "linear":
+        batch = {k: v for k, v in batch.items() if k != "future_target"}   # skip the model's own loss
     out = model(**batch)
-    loss = out.loss
-    if loss is not None:
-        is_target = torch.isnan(batch["future_covariates"][:, 0])
-        loss = loss * is_target.numel() / is_target.sum()
-    return loss, out.quantile_preds[RESP::2]
+    q = out.quantile_preds[RESP::2]
+    if target is None:
+        return None, q
+    if loss_space == "linear":
+        return quantile_loss(q, target[RESP::2], model.quantiles), q
+    is_target = torch.isnan(batch["future_covariates"][:, 0])
+    return out.loss * is_target.numel() / is_target.sum(), q

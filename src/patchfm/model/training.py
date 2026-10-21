@@ -5,15 +5,18 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import signal
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import matplotlib
 import pandas as pd
 import torch
+import yaml
 
 from patchfm.model.chronos2 import META_FILE, save_model
 
@@ -21,6 +24,21 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 STATE_FILE = "train_state.pt"
+
+
+class _ConfigLoader(yaml.SafeLoader):
+    pass
+
+
+# PyYAML follows YAML 1.1, where a float needs a dot: 1.0e-5 loads as a float but 1e-5 as a string.
+_ConfigLoader.add_implicit_resolver("tag:yaml.org,2002:float",
+                                    re.compile(r"^[-+]?[0-9][0-9_]*(?:\.[0-9_]*)?[eE][-+]?[0-9]+$"),
+                                    list("-+0123456789"))
+
+
+def load_yaml(text: str):
+    """yaml.safe_load, except that 1e-5 is a float (so `--set lr=1e-5` works)."""
+    return yaml.load(text, Loader=_ConfigLoader)
 
 
 def lr_factor(cfg: dict):
@@ -44,6 +62,61 @@ def param_groups(model, weight_decay: float) -> list[dict]:
     return [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
 
 
+class EMA:
+    """Exponential moving average of the trainable weights, for val evals and the saved models.
+
+    At a constant LR, val CRPS of single checkpoints moved by +/-10% from one eval to the next
+    (c2_ft_v3, steps 1000-2500). The average over the last ~1/(1 - decay) steps is steadier.
+    After n updates the decay is min(decay, (1 + n) / (10 + n)), so early on the average covers
+    about the last n/10 steps and doesn't hold on to the starting weights (zero-shot ones in a
+    fresh run: 0.999 alone would still give them 37% weight after 1000 steps).
+    """
+
+    def __init__(self, model: torch.nn.Module, decay: float):
+        self.decay, self.updates = decay, 0
+        named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        self.names = [n for n, _ in named]
+        self.shadow = [p.detach().clone() for _, p in named]
+
+    @staticmethod
+    def _params(model) -> list[torch.Tensor]:
+        return [p for p in model.parameters() if p.requires_grad]
+
+    @torch.no_grad()
+    def update(self, model) -> None:
+        decay = min(self.decay, (1 + self.updates) / (10 + self.updates))
+        torch._foreach_lerp_(self.shadow, self._params(model), 1.0 - decay)
+        self.updates += 1
+
+    @contextmanager
+    def applied(self, model):
+        """Inside the block the model has the averaged weights; its own come back afterwards."""
+        params = self._params(model)
+        with torch.no_grad():
+            backup = [p.detach().clone() for p in params]
+            for p, s in zip(params, self.shadow):
+                p.copy_(s)
+        try:
+            yield model
+        finally:
+            with torch.no_grad():
+                for p, b in zip(params, backup):
+                    p.copy_(b)
+
+    def state_dict(self) -> dict:
+        return {"decay": self.decay, "updates": self.updates,
+                "shadow": {n: s.cpu() for n, s in zip(self.names, self.shadow)}}
+
+    def load_state_dict(self, st: dict) -> None:
+        """Loads the averaged weights; the decay stays this EMA's (the config's)."""
+        if list(st["shadow"]) != self.names:
+            raise ValueError("saved EMA weights don't match the model's parameters")
+        self.updates = st.get("updates", 0)
+        with torch.no_grad():
+            for s, v in zip(self.shadow, st["shadow"].values()):
+                s.copy_(v)
+
+
 # ---------------------------------------------------------------- checkpoints
 
 def _retry(fn, tries: int = 5):
@@ -57,9 +130,11 @@ def _retry(fn, tries: int = 5):
             time.sleep(1 + i)
 
 
-def save_last(model, opt, sched, step: int, best: float, run_dir: Path, meta: dict, horizon: int) -> None:
+def save_last(model, opt, sched, step: int, best: float, run_dir: Path, meta: dict, horizon: int,
+              ema: EMA | None = None) -> None:
     """Write last/ such that a complete checkpoint exists at every moment.
 
+    last/ holds the raw weights, for resuming; the EMA weights go in train_state.pt.
     The new checkpoint goes to last.tmp/. train_state.pt is written last, so its presence
     marks the checkpoint complete. Then last/ -> last.old/, last.tmp/ -> last/, and
     last.old/ is deleted. find_last recovers from a kill at any point in between.
@@ -70,7 +145,8 @@ def save_last(model, opt, sched, step: int, best: float, run_dir: Path, meta: di
     save_model(model, tmp, {**meta, "step": step}, horizon)
     torch.save({"optimizer": opt.state_dict(), "scheduler": sched.state_dict(), "step": step,
                 "best_val_loss": best, "torch_rng": torch.get_rng_state(),
-                "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None},
+                "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                **({"ema": ema.state_dict()} if ema else {})},
                tmp / STATE_FILE)
     if old.exists():
         _retry(lambda: shutil.rmtree(old))
@@ -93,15 +169,42 @@ def find_last(run_dir: Path) -> Path | None:
     return best
 
 
-def load_train_state(ckpt: Path, opt, sched) -> dict:
+def load_train_state(ckpt: Path, opt, sched, ema: EMA | None = None) -> dict:
+    """Restores optimizer, scheduler, RNG and, if both sides have one, the EMA; returns the saved state."""
     st = torch.load(ckpt / STATE_FILE, weights_only=False)
     opt.load_state_dict(st["optimizer"])
     sched.load_state_dict(st["scheduler"])
+    if ema is not None and "ema" in st:
+        ema.load_state_dict(st["ema"])
     if st.get("torch_rng") is not None:
         torch.set_rng_state(st["torch_rng"])
     if st.get("cuda_rng") is not None and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(st["cuda_rng"])
     return st
+
+
+def shard_changes(run_info: dict, norm_stats: dict | None, manifest: dict) -> list[str]:
+    """How the shards differ from the build a run started on; empty if they are the same build.
+
+    run_info is the run's run.json; norm_stats are the stats its checkpoint was trained with.
+    Runs from before these were recorded are compared on the build time alone.
+    """
+    out = []
+    if run_info.get("shards_created") != manifest["created"]:
+        out.append(f"rebuilt at {manifest['created']}; the run started on the {run_info.get('shards_created')} build")
+    old_ids = run_info.get("shards_dandisets")
+    new_ids = sorted(d["id"] for d in manifest["dandisets"])
+    if old_ids is not None and sorted(old_ids) != new_ids:
+        out.append(f"dandisets {sorted(old_ids)} -> {new_ids}")
+    for mode, chans in (manifest["norm_stats"].items() if norm_stats else ()):
+        for ch, new in chans.items():
+            old = norm_stats.get(mode, {}).get(ch)
+            if old is None:
+                out.append(f"{mode} {ch}: new norm stats (mean {new['mean']:.4g}, std {new['std']:.4g})")
+            elif old != new:
+                out.append(f"{mode} {ch} norm: mean {old['mean']:.4g} -> {new['mean']:.4g}, "
+                           f"std {old['std']:.4g} -> {new['std']:.4g}")
+    return out
 
 
 # ---------------------------------------------------------------- stopping
@@ -177,12 +280,13 @@ class History:
         pd.DataFrame(self.rows).to_csv(self.path, index=False)
 
 
-def plot_progress(hist: pd.DataFrame, out: Path, title: str) -> None:
-    """Training curves for a quick look: loss, val CRPS vs persistence, RMSE, spikes, coverage, LR."""
+def plot_progress(hist: pd.DataFrame, out: Path, title: str, grad_clip: float | None = None) -> None:
+    """Training curves for a quick look: loss, val CRPS vs persistence, RMSE, grad norm, spikes over
+    the whole horizon and its first 20 ms, coverage, LR."""
     if hist.empty:
         return
     tr, va = hist[hist.kind == "train"], hist[hist.kind == "val"]
-    fig, ax = plt.subplots(2, 3, figsize=(15, 7.5))
+    fig, ax = plt.subplots(2, 4, figsize=(20, 7.5))
 
     def line(a, df, col, **kw):
         if col in df and df[col].notna().any():
@@ -193,10 +297,12 @@ def plot_progress(hist: pd.DataFrame, out: Path, title: str) -> None:
         a.plot(tr.step, tr.loss, color="C0", alpha=0.3, lw=0.8)
         a.plot(tr.step, tr.loss.rolling(10, min_periods=1).mean(), color="C0", label="train")
     line(a, va, "loss", color="C3", marker="o", ms=3, label="val")
+    line(a, va, "raw_loss", color="C3", ls=":", lw=0.8, label="val, raw weights (no EMA)")
     a.set_yscale("log")
     a.set_title("loss (model units)")
     a = ax[0, 1]
     line(a, va, "cc_crps", color="C0", marker="o", ms=3, label="model")
+    line(a, va, "raw_cc_crps", color="C0", ls=":", lw=0.8, label="raw weights (no EMA)")
     line(a, va, "cc_pers_crps", color="0.5", ls="--", label="persistence")
     a.set_yscale("log")
     a.set_title("val CRPS, CC/I0 (mV)")
@@ -204,20 +310,39 @@ def plot_progress(hist: pd.DataFrame, out: Path, title: str) -> None:
     line(a, va, "cc_rmse_median", color="C0", marker="o", ms=3, label="median, all")
     line(a, va, "cc_rmse_subthreshold", color="C2", marker="o", ms=3, label="median, spikes masked")
     a.set_title("val RMSE (mV)")
+    a = ax[0, 3]
+    if "grad_norm" in tr:
+        a.plot(tr.step, tr.grad_norm, color="C0", lw=0.8, label="before clipping")
+    if grad_clip:
+        a.axhline(grad_clip, color="C3", ls="--", lw=0.8, label="clip")
+    a.set_yscale("log")
+    a.set_title("grad norm")
     a = ax[1, 0]
     line(a, va, "cc_gamma", color="C0", marker="o", ms=3, label="coincidence factor")
     a.set_ylim(-0.1, 1)
-    a.set_title("val spike timing (median forecast)")
+    a.set_title("val spike timing, whole horizon (median)")
     if "cc_spike_count_err" in va:
         b = a.twinx()
         b.plot(va.step, va.cc_spike_count_err, color="C1", marker="s", ms=3, label="|count error|")
-        b.set_ylabel("spikes per window", color="C1")
+        b.set_ylabel("|count error|, spikes per window", color="C1")
     a = ax[1, 1]
-    line(a, va, "cc_coverage_80", color="C0", marker="o", ms=3, label="10-90% band")
-    a.axhline(0.8, color="0.5", ls="--", lw=0.8)
-    a.set_ylim(0, 1)
-    a.set_title("val coverage (nominal 0.8)")
+    line(a, va, "cc_gamma_early", color="C0", marker="o", ms=3, label="coincidence factor")
+    a.set_ylim(-0.1, 1)
+    a.set_title("val spikes, first 20 ms (median)")
+    if "cc_peak_err_early" in va and va.cc_peak_err_early.notna().any():
+        b = a.twinx()
+        b.plot(va.step, va.cc_peak_err_early, color="C1", marker="s", ms=3)
+        b.axhline(0, color="C1", ls=":", lw=0.8)
+        b.set_ylabel("spike peak undershoot (mV)", color="C1")
     a = ax[1, 2]
+    line(a, va, "cc_coverage_80", color="C0", marker="o", ms=3, label="inside 10-90% band")
+    line(a, va, "cc_below_q10", color="C3", marker="v", ms=3, label="below 10% quantile")
+    line(a, va, "cc_above_q90", color="C2", marker="^", ms=3, label="above 90% quantile")
+    for y in (0.8, 0.1):
+        a.axhline(y, color="0.5", ls="--", lw=0.8)
+    a.set_ylim(0, 1)
+    a.set_title("val coverage (nominal 0.8, misses 0.1 per side)")
+    a = ax[1, 3]
     line(a, tr, "lr", color="C0", label="lr")
     a.set_yscale("log")
     a.set_title("learning rate / throughput")
