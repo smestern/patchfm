@@ -16,7 +16,8 @@ import torch
 from chronos.chronos2.model import Chronos2Model
 from chronos.chronos_bolt import InstanceNorm
 
-from patchfm.model.windows import NORMS, PATCH, PRENORMALIZED, RESP
+from patchfm.model.cell_embedder import load_cell_embedder, save_cell_embedder
+from patchfm.model.windows import NORMS, PATCH, PRENORMALIZED
 
 META_FILE = "patchfm.json"
 LOSS_SPACES = ("arcsinh", "linear")
@@ -61,8 +62,11 @@ def load_model(name_or_path, norm: str | None = None, device="cuda") -> tuple[Ch
         model.instance_norm = FixedNorm(use_arcsinh=model.chronos_config.use_arcsinh)
     _run_in_fp32(model.input_patch_embedding)
     _run_in_fp32(model.output_patch_embedding)
+    model = model.to(device)
+    if Path(name_or_path).is_dir():
+        load_cell_embedder(model, Path(name_or_path))
     meta["norm"] = norm
-    return model.to(device), meta
+    return model, meta
 
 
 def save_model(model: Chronos2Model, path: Path, meta: dict, horizon: int) -> None:
@@ -71,7 +75,12 @@ def save_model(model: Chronos2Model, path: Path, meta: dict, horizon: int) -> No
     cc.max_output_patches = max(cc.max_output_patches, -(-horizon // PATCH))
     model.config.chronos_config = dict(cc.__dict__)
     path.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(path)
+    if hasattr(model, "cell_embedder"):   # saved on its own; Chronos2Model.from_pretrained doesn't know it
+        model.save_pretrained(path, state_dict={k: v for k, v in model.state_dict().items()
+                                                if not k.startswith("cell_embedder.")})
+        save_cell_embedder(model, path)
+    else:
+        model.save_pretrained(path)
     (path / META_FILE).write_text(json.dumps(meta, indent=1, default=str))
 
 
@@ -81,7 +90,7 @@ def quantile_levels(model: Chronos2Model) -> np.ndarray:
 
 def to_device(batch: dict, device) -> dict:
     """Model kwargs on device (drops bookkeeping keys such as 'rows')."""
-    keys = ("context", "group_ids", "future_covariates", "future_target")
+    keys = ("context", "group_ids", "future_covariates", "future_target", "embed_support")
     out = {k: torch.as_tensor(batch[k]).to(device, non_blocking=True) for k in keys if k in batch}
     out["num_output_patches"] = int(batch["num_output_patches"])
     return out
@@ -100,6 +109,9 @@ def quantile_loss(q_preds: torch.Tensor, target: torch.Tensor, quantiles: torch.
 def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh") -> tuple[torch.Tensor | None, torch.Tensor]:
     """(loss over target rows, response quantiles [n, Q, H] in model input units).
 
+    Target rows are the ones whose future covariates are NaN (windows.chronos2_batch): one response
+    per group, however many support rows the group has.
+
     loss_space "arcsinh" is Chronos2Model's own loss, which it computes after its arcsinh. It
     averages over every row, including the known-covariate rows that contribute zero, so we
     rescale it to a mean over target rows. "linear" is the same loss on the forecasts in model
@@ -110,13 +122,26 @@ def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh") -> t
     if loss_space not in LOSS_SPACES:
         raise ValueError(f"loss_space must be one of {LOSS_SPACES}, got {loss_space!r}")
     target = batch.get("future_target")
-    if loss_space == "linear":
-        batch = {k: v for k, v in batch.items() if k != "future_target"}   # skip the model's own loss
-    out = model(**batch)
-    q = out.quantile_preds[RESP::2]
+    support = batch.get("embed_support")
+    is_target = torch.isnan(batch["future_covariates"][:, 0])
+    drop = {"embed_support"} | ({"future_target"} if loss_space == "linear" else set())   # linear: skip its own loss
+    batch = {k: v for k, v in batch.items() if k not in drop}
+    has_embedder = hasattr(model, "cell_embedder")
+    if has_embedder != (support is not None):
+        raise ValueError("a model with a cell embedder needs the batch's embed_support, and only such a model takes it")
+    if has_embedder:   # the cell vector goes onto every input token of the target response rows
+        cell = model.cell_embedder(support)
+        bias = torch.zeros(len(is_target), cell.shape[-1], device=cell.device, dtype=cell.dtype)
+        bias[is_target] = cell
+        model.encoder.row_bias = bias
+    try:
+        out = model(**batch)
+    finally:
+        if has_embedder:
+            model.encoder.row_bias = None
+    q = out.quantile_preds[is_target]
     if target is None:
         return None, q
     if loss_space == "linear":
-        return quantile_loss(q, target[RESP::2], model.quantiles), q
-    is_target = torch.isnan(batch["future_covariates"][:, 0])
+        return quantile_loss(q, target[is_target], model.quantiles), q
     return out.loss * is_target.numel() / is_target.sum(), q

@@ -10,9 +10,10 @@ import pandas as pd
 import torch
 
 from patchfm.data.shards import ShardStore
+from patchfm.model.calibration import apply_spread_scales
 from patchfm.model.chronos2 import forward, quantile_levels, to_device
 from patchfm.model.metrics import window_metrics
-from patchfm.model.windows import RESP, STIM, anchors, chronos2_batch, prepare, to_physical
+from patchfm.model.windows import RESP, STIM, anchors, chronos2_batch, prepare, prepare_support, to_physical
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -22,29 +23,57 @@ SUMMARY_METRICS = ("crps", "mae_median", "rmse_median", "rmse_subthreshold", "co
                    "n_spikes_true", "n_spikes_pred", "gamma", "gamma_early", "peak_err_early")
 
 
-@torch.no_grad()
+def _forecasts(model, norm, store, windows, rows, context_len, horizon, batch_size, loss_space, device, support=None,
+               support_mode="rows"):
+    """(start, windows, rows, loss, quantiles [b, Q, H] in mV/pA) per batch, with the model in eval mode.
+    support: (windows [n, k, >= C+H, 2], rows [n, k]) from other sweeps of each window's cell, or None."""
+    was_training = model.training
+    model.eval()
+    length = context_len + horizon
+    try:
+        for s in range(0, len(rows), batch_size):
+            w, r = windows[s:s + batch_size, :length], rows[s:s + batch_size]
+            sup = None if support is None else prepare_support(
+                store, (support[0][s:s + batch_size], support[1][s:s + batch_size]), norm, context_len, length)
+            b = to_device(chronos2_batch(prepare(store, w, r, norm, context_len), context_len, horizon, sup,
+                                         support_mode), device)
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=str(device).startswith("cuda")):
+                loss, q = forward(model, b, loss_space)
+            yield s, w, r, loss, to_physical(store, q.float().cpu().numpy(), r, norm, anchor=anchors(w, context_len))
+    finally:
+        model.train(was_training)
+
+
+def predict_quantiles(model, norm: str, store: ShardStore, windows: np.ndarray, rows: np.ndarray, context_len: int,
+                      horizon: int, *, batch_size: int = 16, support=None, support_mode: str = "rows",
+                      device="cuda") -> np.ndarray:
+    """Raw (uncalibrated) quantile forecasts [n, Q, H] in mV/pA."""
+    return np.concatenate([q for *_, q in _forecasts(model, norm, store, windows, rows, context_len, horizon,
+                                                     batch_size, "arcsinh", device, support, support_mode)])
+
+
 def evaluate(model, norm: str, store: ShardStore, windows: np.ndarray, rows: np.ndarray, context_len: int,
              horizon: int, *, batch_size: int = 16, n_examples: int = 8, spike_threshold_mV: float = -20.0,
-             early_ms: float = 20.0, loss_space: str = "arcsinh", device="cuda") -> tuple[pd.DataFrame, dict]:
+             early_ms: float = 20.0, loss_space: str = "arcsinh", calibration: np.ndarray | None = None,
+             support=None, support_mode: str = "rows", device="cuda") -> tuple[pd.DataFrame, dict]:
     """Model and persistence metrics per window, plus the mean loss (in loss_space) and examples to plot.
 
     windows [n, >= C+H, 2] in mV/pA; each window's first C+H samples are used.
-    Persistence repeats the last context value (its CRPS is the MAE).
+    Persistence repeats the last context value (its CRPS is the MAE). calibration: spread scales per
+    quantile level (patchfm.model.calibration), applied before the metrics; the loss is the model's own.
+    support: windows from other sweeps of each window's cell, for models trained with them (as extra
+    rows or for the cell embedder: support_mode).
     """
-    was_training = model.training
-    model.eval()
     windows = windows[:, :context_len + horizon]
     quantiles = quantile_levels(model)
     lv = {q: int(np.argmin(np.abs(quantiles - q))) for q in (0.1, 0.5, 0.9)}
     modes = store.sweeps["clamp_mode"].to_numpy()[rows]
     frames, losses, kept = [], [], {}
     want = _example_picks(store, windows, rows, context_len, n_examples, spike_threshold_mV)
-    for s in range(0, len(rows), batch_size):
-        w, r = windows[s:s + batch_size], rows[s:s + batch_size]
-        b = to_device(chronos2_batch(prepare(store, w, r, norm, context_len), context_len, horizon), device)
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=str(device).startswith("cuda")):
-            loss, q = forward(model, b, loss_space)
-        q = to_physical(store, q.float().cpu().numpy(), r, norm, anchor=anchors(w, context_len))
+    for s, w, r, loss, q in _forecasts(model, norm, store, windows, rows, context_len, horizon, batch_size,
+                                       loss_space, device, support, support_mode):
+        if calibration is not None:
+            q = apply_spread_scales(q, quantiles, calibration)
         target = w[:, context_len:, RESP]
         m = window_metrics(target, q, quantiles, modes[s:s + batch_size], store.rate_hz,
                            spike_threshold_mV=spike_threshold_mV, early_ms=early_ms)
@@ -57,7 +86,6 @@ def evaluate(model, norm: str, store: ShardStore, windows: np.ndarray, rows: np.
             if s + j in want:
                 kept[s + j] = {"window": w[j], "row": int(r[j]),
                                "q10": q[j, lv[0.1]], "q50": q[j, lv[0.5]], "q90": q[j, lv[0.9]]}
-    model.train(was_training)
     df = pd.concat(frames, ignore_index=True)
     meta = store.sweeps.iloc[rows][list(META_COLUMNS)].reset_index()
     df = pd.concat([meta.rename(columns={"index": "row"}), df], axis=1)

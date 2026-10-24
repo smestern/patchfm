@@ -4,6 +4,9 @@ One example is one Chronos-2 *group*: two rows with the same group id.
   row 2i    stimulus, a known covariate: its future values go in future_covariates
   row 2i+1  response, the target: future_covariates NaN, future values in future_target
 Chronos-2's loss masks known covariates, so only the response is scored.
+With support windows (other sweeps of the same cell, SupportSampler), each support adds its
+stimulus and response rows to the group as known covariates, past and future both given, so
+the model can read how this cell responds: the model is never told which cell it is.
 
 norm="fixed" feeds windows normalized with the manifest's train-split stats per clamp mode
 (ShardStore.norm_params) and disables Chronos-2's per-row scaling (chronos2.FixedNorm).
@@ -21,6 +24,8 @@ too high when starting below -61 mV and too low above -55 mV, already in the fir
 
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 import pandas as pd
 import torch
@@ -31,6 +36,23 @@ STIM, RESP = 0, 1
 PATCH = 16  # Chronos-2 input/output patch size
 NORMS = ("fixed", "anchored", "instance")
 PRENORMALIZED = ("fixed", "anchored")   # normalized here, with Chronos-2's own scaling off (chronos2.FixedNorm)
+SUPPORT_SEED = 7919   # extra rng seed component for support draws, separate from the target windows
+SUPPORT_MODES = ("rows", "embed")   # support windows as extra known rows, or to the cell embedder
+
+
+def range_stats(norm_stats: dict, response_range_mV, modes=("CC", "I0")) -> dict:
+    """norm_stats with the current-clamp response mapped from response_range_mV onto [-1, 1].
+
+    The manifest's stats centre Vm on the train mean (-60.8 mV), which is also where forecasts drift
+    (c2_ft_v4): a range of (-140, 80) mV moves the model's zero to -30 mV and keeps spike peaks
+    (+30 mV -> 0.55) out of the arcsinh's compressed range (4.9 with the manifest's std).
+    """
+    lo, hi = (float(x) for x in response_range_mV)
+    out = copy.deepcopy(norm_stats)
+    for mode in modes:
+        if mode in out:
+            out[mode]["response"] = {"mean": (lo + hi) / 2, "std": (hi - lo) / 2}
+    return out
 
 
 def anchors(windows: np.ndarray, context_len: int) -> np.ndarray:
@@ -69,26 +91,85 @@ def to_physical(store: ShardStore, x: np.ndarray, rows: np.ndarray, norm: str, c
     return x * std[:, channel].reshape(shape) + mean[:, channel].reshape(shape)
 
 
-def chronos2_batch(x: np.ndarray, context_len: int, horizon: int) -> dict:
-    """Model-unit windows [n, C+H, 2] -> Chronos2Model.forward kwargs (numpy arrays)."""
+def chronos2_batch(x: np.ndarray, context_len: int, horizon: int, support: np.ndarray | None = None,
+                   support_mode: str = "rows") -> dict:
+    """Model-unit windows [n, C+H, 2] -> Chronos2Model.forward kwargs (numpy arrays).
+
+    Each group's rows are the target's stimulus and response. With support [n, k, C+H, 2] and
+    support_mode "rows", each support's stimulus and response follow as known covariates; with
+    "embed", the supports go to the cell embedder as batch["embed_support"] instead. Only the target
+    response is a target.
+    """
+    if support_mode not in SUPPORT_MODES:
+        raise ValueError(f"support_mode must be one of {SUPPORT_MODES}, got {support_mode!r}")
+    if support is not None and support_mode == "embed":
+        out = chronos2_batch(x, context_len, horizon)
+        out["embed_support"] = np.ascontiguousarray(support, dtype=np.float32)
+        return out
     n, length, _ = x.shape
     if length != context_len + horizon:
         raise ValueError(f"window length {length} != context {context_len} + horizon {horizon}")
     if horizon % PATCH:
         raise ValueError(f"horizon {horizon} must be a multiple of the patch size {PATCH}")
-    series = np.ascontiguousarray(x.transpose(0, 2, 1), dtype=np.float32).reshape(2 * n, length)
+    windows = x[:, None] if support is None else np.concatenate([x[:, None], support], axis=1)   # [n, 1+k, L, 2]
+    per_group = 2 * windows.shape[1]
+    series = np.ascontiguousarray(windows.transpose(0, 1, 3, 2), dtype=np.float32).reshape(n * per_group, length)
+    is_target = np.zeros(n * per_group, bool)
+    is_target[RESP::per_group] = True
     future = series[:, context_len:]
     future_covariates = future.copy()
-    future_covariates[RESP::2] = np.nan     # response is the target
+    future_covariates[is_target] = np.nan        # the target response
     future_target = future.copy()
-    future_target[STIM::2] = np.nan         # stimulus is known; never scored
+    future_target[~is_target] = np.nan           # known covariates are never scored
     return {
         "context": series[:, :context_len].copy(),
-        "group_ids": np.repeat(np.arange(n, dtype=np.int64), 2),
+        "group_ids": np.repeat(np.arange(n, dtype=np.int64), per_group),
         "future_covariates": future_covariates,
         "future_target": future_target,
         "num_output_patches": horizon // PATCH,
     }
+
+
+class SupportSampler:
+    """Windows from other sweeps of a target's cell, to give the model context about the cell.
+
+    Per support, `candidates` windows are drawn from the cell's other eligible sweeps (weighted by
+    length, like training windows) and the one whose stimulus varies most is kept: steps are where
+    passive properties (input resistance, time constant, sag) show. Every cell in v1_25k_f16 has at
+    least 2 eligible sweeps (median ~39); a cell without another one is an error.
+    """
+
+    def __init__(self, store: ShardStore, length: int, *, split=None, clamp_modes=None, heldout: bool | None = None):
+        self.store, self.length = store, length
+        rows = store.rows(split, clamp_modes, heldout, min_length=length)
+        cells = store.sweeps["cell_idx"].to_numpy()[rows]
+        order = np.argsort(cells, kind="stable")
+        self.rows, cells = rows[order], cells[order]
+        self.cells, self.start = np.unique(cells, return_index=True)
+        self.end = np.append(self.start[1:], len(self.rows))
+        self.weight = (store.sweeps["length"].to_numpy()[self.rows] - length + 1).astype(np.float64)
+
+    def sample(self, rng: np.random.Generator, rows: np.ndarray, k: int = 1,
+               candidates: int = 8) -> tuple[np.ndarray, np.ndarray]:
+        """(windows [n, k, length, 2] in mV/pA, rows [n, k]) for target rows [n]."""
+        lengths = self.store.sweeps["length"].to_numpy()
+        target_cells = self.store.sweeps["cell_idx"].to_numpy()[rows]
+        out_w = np.empty((len(rows), k, self.length, 2), np.float32)
+        out_r = np.empty((len(rows), k), np.int64)
+        for i, (row, cell) in enumerate(zip(rows, target_cells)):
+            j = np.searchsorted(self.cells, cell)
+            if j == len(self.cells) or self.cells[j] != cell:
+                raise ValueError(f"cell {cell} has no eligible sweeps for support")
+            cand, wts = self.rows[self.start[j]:self.end[j]], self.weight[self.start[j]:self.end[j]].copy()
+            wts[cand == row] = 0
+            if wts.sum() == 0:
+                raise ValueError(f"cell {cell} has no eligible sweep besides row {row}")
+            pick = rng.choice(cand, size=candidates * k, p=wts / wts.sum())
+            starts = rng.integers(0, lengths[pick] - self.length + 1)
+            ws = np.stack([self.store.window(r, s0, self.length) for r, s0 in zip(pick, starts)])
+            best = np.argsort(-np.ptp(ws[:, :, STIM], axis=1), kind="stable")[:k]
+            out_w[i], out_r[i] = ws[best], pick[best]
+        return out_w, out_r
 
 
 def eval_windows(store: ShardStore, n: int, length: int, *, split="val", clamp_modes=None,
@@ -112,14 +193,18 @@ def eval_windows(store: ShardStore, n: int, length: int, *, split="val", clamp_m
     return np.concatenate(ws), np.concatenate(rs)
 
 
-def save_eval_set(path, store: ShardStore, windows: np.ndarray, rows: np.ndarray) -> None:
-    """Freeze an evaluation set: the windows themselves, plus sweep_uid to find their rows again.
+def save_eval_set(path, store: ShardStore, windows: np.ndarray, rows: np.ndarray,
+                  support: tuple[np.ndarray, np.ndarray] | None = None) -> None:
+    """Freeze an evaluation set: the windows themselves, plus sweep_uid to find their rows again;
+    with support (windows [n, k, L, 2], rows [n, k]) from SupportSampler, those too.
 
     eval_windows depends on everything in the store (it splits windows across dandisets), so a
     rebuild that adds data would otherwise swap the val set mid-run.
     """
-    np.savez(path, windows=windows.astype(np.float32, copy=False), rows=rows,
-             sweep_uid=store.sweeps["sweep_uid"].to_numpy()[rows].astype(str))
+    uid = store.sweeps["sweep_uid"].to_numpy()
+    extra = {} if support is None else {"support_windows": support[0].astype(np.float16),   # half the space; ~0.03 mV
+                                        "support_sweep_uid": uid[support[1]].astype(str)}
+    np.savez(path, windows=windows.astype(np.float32, copy=False), rows=rows, sweep_uid=uid[rows].astype(str), **extra)
 
 
 def load_eval_set(path, store: ShardStore) -> tuple[np.ndarray, np.ndarray]:
@@ -133,30 +218,65 @@ def load_eval_set(path, store: ShardStore) -> tuple[np.ndarray, np.ndarray]:
     return windows, rows
 
 
+def load_eval_support(path, store: ShardStore) -> tuple[np.ndarray, np.ndarray] | None:
+    """(support windows [n, k, L, 2], rows [n, k]) saved with an eval set, or None if it has none."""
+    with np.load(path) as f:
+        if "support_windows" not in f:
+            return None
+        windows, uids = f["support_windows"], f["support_sweep_uid"]
+    rows = pd.Index(store.sweeps["sweep_uid"]).get_indexer(uids.ravel()).reshape(uids.shape)
+    if (rows < 0).any():
+        raise ValueError(f"{path}: {(rows < 0).sum()} support sweeps are no longer in {store.root}")
+    return windows, rows
+
+
+def prepare_support(store: ShardStore, support: tuple[np.ndarray, np.ndarray], norm: str, context_len: int,
+                    length: int) -> np.ndarray:
+    """Support windows [n, k, >= L, 2] in mV/pA -> model units [n, k, L, 2], each with its own row's stats."""
+    w, r = support
+    n, k = r.shape
+    return prepare(store, w[:, :, :length].reshape(n * k, length, 2), r.ravel(), norm, context_len).reshape(n, k, length, 2)
+
+
 class WindowBatches(torch.utils.data.IterableDataset):
     """Endless random batches (sampled uniformly over recorded time) for training.
 
     Each DataLoader worker opens its own ShardStore (memmaps don't survive Windows spawn) and
     draws from its own rng, seeded by (seed..., worker id); pass the resume step in `seed`
     so a resumed run doesn't replay the same windows. norm_stats overrides the manifest's (ShardStore).
+    support_sweeps adds that many windows from other sweeps of each target's cell (SupportSampler,
+    best of support_candidates draws each), as rows or for the cell embedder (support_mode), drawn
+    from a separate rng so the target windows are the same as without support.
     """
 
     def __init__(self, root, *, batch_size: int, context_len: int, horizon: int, norm: str,
-                 seed, split="train", clamp_modes=None, heldout: bool | None = False, norm_stats: dict | None = None):
+                 seed, split="train", clamp_modes=None, heldout: bool | None = False, norm_stats: dict | None = None,
+                 support_sweeps: int = 0, support_mode: str = "rows", support_candidates: int = 8):
         super().__init__()
         self.root, self.batch_size, self.norm, self.norm_stats = root, batch_size, norm, norm_stats
-        self.context_len, self.horizon = context_len, horizon
+        self.context_len, self.horizon, self.support_sweeps = context_len, horizon, support_sweeps
+        self.support_mode, self.support_candidates = support_mode, support_candidates
         self.seed = [int(s) for s in np.atleast_1d(seed)]
         self.split, self.clamp_modes, self.heldout = split, clamp_modes, heldout
 
     def __iter__(self):
         info = torch.utils.data.get_worker_info()
-        rng = np.random.default_rng([*self.seed, info.id if info else 0])
+        worker = info.id if info else 0
+        rng = np.random.default_rng([*self.seed, worker])
         store = ShardStore(self.root, self.norm_stats)
         length = self.context_len + self.horizon
+        if self.support_sweeps:
+            sampler = SupportSampler(store, length, split=self.split, clamp_modes=self.clamp_modes, heldout=self.heldout)
+            rng_support = np.random.default_rng([*self.seed, worker, SUPPORT_SEED])
         while True:
             w, rows = store.sample_windows(rng, self.batch_size, length, split=self.split,
                                            clamp_modes=self.clamp_modes, heldout=self.heldout)
-            batch = chronos2_batch(prepare(store, w, rows, self.norm, self.context_len), self.context_len, self.horizon)
+            support = None
+            if self.support_sweeps:
+                support = prepare_support(store, sampler.sample(rng_support, rows, self.support_sweeps,
+                                                                self.support_candidates),
+                                          self.norm, self.context_len, length)
+            batch = chronos2_batch(prepare(store, w, rows, self.norm, self.context_len), self.context_len, self.horizon,
+                                   support, self.support_mode)
             batch["rows"] = rows
             yield batch

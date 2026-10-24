@@ -53,13 +53,24 @@ def lr_factor(cfg: dict):
     return f
 
 
-def param_groups(model, weight_decay: float) -> list[dict]:
-    """No weight decay on norms, biases and token embeddings."""
-    decay, no_decay = [], []
+def param_groups(model, weight_decay: float, lr: float | None = None, embedder_lr_mult: float = 1.0) -> list[dict]:
+    """No weight decay on norms, biases and token embeddings. A cell embedder (trained from scratch,
+    unlike the pretrained backbone) gets its own groups at lr * embedder_lr_mult."""
+    groups = {}
     for name, p in model.named_parameters():
         if p.requires_grad:
-            (decay if p.ndim >= 2 and not name.startswith("shared") else no_decay).append(p)
-    return [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
+            new = name.startswith("cell_embedder.")
+            groups.setdefault((new, p.ndim >= 2 and not name.startswith("shared")), []).append(p)
+    out = []   # backbone decay / no decay first, in that order, so saved optimizer states still line up
+    for new, decays in ((False, True), (False, False), (True, True), (True, False)):
+        params = groups.get((new, decays))
+        if not params:
+            continue
+        g = {"params": params, "weight_decay": weight_decay if decays else 0.0}
+        if new and lr is not None:
+            g["lr"] = lr * embedder_lr_mult
+        out.append(g)
+    return out
 
 
 class EMA:

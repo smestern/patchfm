@@ -99,3 +99,21 @@ def test_linear_loss_weights_spike_peaks_like_rest():
 
     assert float(miss(-70.0, lambda x: x) / miss(30.0, lambda x: x)) == pytest.approx(1.0, rel=1e-4)
     assert 3.5 < float(miss(-70.0, torch.arcsinh) / miss(30.0, torch.arcsinh)) < 5.5
+
+
+def test_forward_with_support(pilot_shards):
+    """Groups of 4 rows (target + one support sweep): one forecast per group, for the target response."""
+    from patchfm.model.windows import SupportSampler, prepare_support
+    model, _ = small("fixed")
+    store = ShardStore(pilot_shards)
+    w, rows = store.sample_windows(np.random.default_rng(0), 4, C + H, clamp_modes=["CC"])
+    sup = SupportSampler(store, C + H, clamp_modes=["CC"]).sample(np.random.default_rng(1), rows, k=1)
+    x = prepare(store, w, rows, "fixed", C)
+    b = to_device(chronos2_batch(x, C, H, prepare_support(store, sup, "fixed", C, C + H)), DEVICE)
+    with torch.no_grad():
+        lin, q = forward(model.eval(), b, "linear")
+        arc, q2 = forward(model, b, "arcsinh")
+    assert q.shape == (4, len(model.chronos_config.quantiles), H) and torch.isfinite(q).all()
+    torch.testing.assert_close(q, q2)
+    torch.testing.assert_close(lin, quantile_loss(q, torch.as_tensor(x[:, C:, 1], device=DEVICE), model.quantiles))
+    assert torch.isfinite(arc)

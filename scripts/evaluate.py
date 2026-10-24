@@ -6,6 +6,8 @@ Writes <out>/report.md, metrics.parquet and example plots.
     uv run python scripts/evaluate.py --model amazon/chronos-2 --norm instance
     uv run python scripts/evaluate.py --model amazon/chronos-2 --norm fixed
     uv run python scripts/evaluate.py --model <run>/best --split heldout_sweeps
+
+A checkpoint's calibration.json (scripts/calibrate.py) is applied unless --no-calibration.
 """
 
 from __future__ import annotations
@@ -21,9 +23,10 @@ import numpy as np
 
 from patchfm import paths
 from patchfm.data.shards import ShardStore
-from patchfm.model.chronos2 import load_model
+from patchfm.model.calibration import load_calibration
+from patchfm.model.chronos2 import load_model, quantile_levels
 from patchfm.model.evaluate import evaluate, headline, plot_examples, summarize
-from patchfm.model.windows import NORMS, PRENORMALIZED, eval_windows
+from patchfm.model.windows import NORMS, PRENORMALIZED, SUPPORT_SEED, SupportSampler, eval_windows
 
 SPLITS = {  # name -> (split, heldout)
     "val": ("val", None),
@@ -45,6 +48,7 @@ def main() -> int:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--batch", type=int, default=16)
     p.add_argument("--spike-threshold", type=float, default=-20.0, help="mV")
+    p.add_argument("--no-calibration", action="store_true", help="ignore the checkpoint's calibration.json")
     p.add_argument("--out", help="output dir (default: $PATCHFM_RUNS_ROOT/eval/<model>_<norm>_C<C>_H<H>_<split>)")
     args = p.parse_args()
 
@@ -52,7 +56,9 @@ def main() -> int:
     model, meta = load_model(args.model, args.norm)
     # A fine-tuned checkpoint carries the norm stats it was trained with; a later rebuild may differ.
     store = ShardStore(shards, meta.get("norm_stats") if meta["norm"] in PRENORMALIZED else None)
-    tag = re.sub(r"[^\w.-]+", "_", str(args.model).strip("/\\"))[-60:]
+    cal = None if args.no_calibration or not Path(args.model).is_dir() else load_calibration(Path(args.model),
+                                                                                             quantile_levels(model))
+    tag = re.sub(r"[^\w.-]+", "_", str(args.model).strip("/\\"))[-60:] + ("_cal" if cal is not None else "")
     out = Path(args.out) if args.out else paths.runs_root() / "eval" / f"{tag}_{meta['norm']}_C{args.context}_H{args.horizon}_{args.split}"
     out.mkdir(parents=True, exist_ok=True)
 
@@ -60,15 +66,24 @@ def main() -> int:
     t0 = time.time()
     w, rows = eval_windows(store, args.n, args.context + args.horizon, split=split, clamp_modes=args.clamp_modes,
                            heldout=heldout, seed=args.seed)
-    print(f"{len(rows)} {args.split} windows loaded in {time.time() - t0:.0f} s; evaluating {args.model} ({meta['norm']} norm)")
+    support = None
+    if meta.get("support_sweeps"):   # windows from other sweeps of each window's cell, as in training
+        support = SupportSampler(store, args.context + args.horizon, split=split, clamp_modes=args.clamp_modes).sample(
+            np.random.default_rng([args.seed, SUPPORT_SEED]), rows, meta["support_sweeps"],
+            meta.get("support_candidates", 8))
+    print(f"{len(rows)} {args.split} windows loaded in {time.time() - t0:.0f} s; evaluating {args.model} "
+          f"({meta['norm']} norm, {'calibrated' if cal is not None else 'uncalibrated'})")
     t0 = time.time()
     df, extra = evaluate(model, meta["norm"], store, w, rows, args.context, args.horizon, batch_size=args.batch,
-                         spike_threshold_mV=args.spike_threshold, loss_space=meta.get("loss_space", "arcsinh"))
+                         spike_threshold_mV=args.spike_threshold, loss_space=meta.get("loss_space", "arcsinh"),
+                         calibration=cal, support=support, support_mode=meta.get("support_mode", "rows"))
     print(f"done in {time.time() - t0:.0f} s")
 
     df.to_parquet(out / "metrics.parquet", index=False)
     head = headline(df, extra["loss"])
-    (out / "summary.json").write_text(json.dumps({"args": vars(args), "meta": meta, "headline": head}, indent=1, default=str))
+    (out / "summary.json").write_text(json.dumps({"args": vars(args), "meta": meta, "headline": head,
+                                                  "calibration": None if cal is None else cal.tolist()},
+                                                 indent=1, default=str))
     plot_examples(extra["examples"], store, args.context, out / "examples.png",
                   f"{args.model} ({meta['norm']} norm), {args.split}: context {args.context}, horizon {args.horizon} samples")
 

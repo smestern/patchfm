@@ -34,6 +34,7 @@ from contextlib import nullcontext
 from importlib.metadata import version
 from pathlib import Path
 
+import numpy as np
 import torch
 import yaml
 from torch.utils.data import DataLoader
@@ -41,11 +42,13 @@ from torch.utils.tensorboard import SummaryWriter
 
 from patchfm import paths
 from patchfm.data.shards import ShardStore, _git_commit
+from patchfm.model.cell_embedder import attach_cell_embedder
 from patchfm.model.chronos2 import META_FILE, forward, load_model, save_model, to_device
 from patchfm.model.evaluate import evaluate, headline, plot_examples
 from patchfm.model.training import (EMA, History, Stopper, deadline, find_last, load_train_state, load_yaml,
                                     lr_factor, param_groups, plot_progress, save_last, shard_changes)
-from patchfm.model.windows import PRENORMALIZED, WindowBatches, eval_windows, load_eval_set, save_eval_set
+from patchfm.model.windows import (PRENORMALIZED, SUPPORT_SEED, SupportSampler, WindowBatches, eval_windows,
+                                   load_eval_set, load_eval_support, range_stats, save_eval_set)
 
 
 def main() -> int:
@@ -84,7 +87,8 @@ def main() -> int:
     if ckpt:
         ck_meta = json.loads((ckpt / META_FILE).read_text())
         run_info = json.loads((run_dir / "run.json").read_text())
-        changes = shard_changes(run_info, ck_meta.get("norm_stats"), store.manifest)
+        # the manifest's stats when the run started (older runs: the checkpoint's, which were the same)
+        changes = shard_changes(run_info, run_info.get("shards_norm_stats", ck_meta.get("norm_stats")), store.manifest)
         if changes and not args.allow_shard_change:
             p.error(f"the shards at {shards} changed since {run_dir.name} started:\n  " + "\n  ".join(changes)
                     + "\nStart a new run, or pass --allow-shard-change to continue this one on the new build "
@@ -102,11 +106,18 @@ def main() -> int:
     model, meta = load_model(ckpt or cfg["model"], cfg["norm"])
     # Norm stats belong to the model: a checkpoint keeps the ones it was trained with, else this build's.
     meta.setdefault("norm_stats", store.manifest["norm_stats"])
+    if not ckpt and cfg.get("response_range_mV"):
+        meta["norm_stats"] = range_stats(meta["norm_stats"], cfg["response_range_mV"])
     store.norm_stats = meta["norm_stats"]
     meta.update(base_model=cfg["model"], shards_version=store.manifest["version"], context_len=C, horizon=H,
-                clamp_modes=cfg["clamp_modes"], loss_space=loss_space, ema_decay=cfg.get("ema_decay", 0), run=str(run_dir))
+                clamp_modes=cfg["clamp_modes"], loss_space=loss_space, ema_decay=cfg.get("ema_decay", 0),
+                support_sweeps=cfg.get("support_sweeps", 0), support_mode=cfg.get("support_mode", "rows"),
+                support_candidates=cfg.get("support_candidates", 8), run=str(run_dir))
+    if meta["support_sweeps"] and meta["support_mode"] == "embed" and not hasattr(model, "cell_embedder"):
+        attach_cell_embedder(model)   # a checkpoint that has one brings it along (load_model)
     model.train()
-    opt = torch.optim.AdamW(param_groups(model, cfg["weight_decay"]), lr=cfg["lr"], fused=True)
+    opt = torch.optim.AdamW(param_groups(model, cfg["weight_decay"], cfg["lr"], cfg.get("embedder_lr_mult", 1.0)),
+                            lr=cfg["lr"], fused=True)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_factor(cfg))
     ema = EMA(model, cfg["ema_decay"]) if cfg.get("ema_decay") else None
     weights = "ema" if ema else "raw"   # which weights best/ and snapshots/ hold
@@ -120,6 +131,7 @@ def main() -> int:
         run_info = {"created": time.strftime("%Y-%m-%dT%H:%M:%S"), "git_commit": _git_commit(),
                     "shards": str(shards), "shards_created": store.manifest["created"],
                     "shards_dandisets": sorted(d["id"] for d in store.manifest["dandisets"]),
+                    "shards_norm_stats": store.manifest["norm_stats"],
                     "shards_git_commit": store.manifest["git_commit"], "torch": torch.__version__,
                     "chronos_forecasting": version("chronos-forecasting"), "gpu": torch.cuda.get_device_name(0)}
         (run_dir / "run.json").write_text(json.dumps(run_info, indent=1))
@@ -136,27 +148,44 @@ def main() -> int:
         log("WARNING: continuing on rebuilt shards (--allow-shard-change):\n  " + "\n  ".join(changes))
         run_info.setdefault("shard_changes", []).append({"step": step, "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                                          "changes": changes})
-        run_info.update(shards_created=store.manifest["created"],
+        run_info.update(shards_created=store.manifest["created"], shards_norm_stats=store.manifest["norm_stats"],
                         shards_dandisets=sorted(d["id"] for d in store.manifest["dandisets"]))
         (run_dir / "run.json").write_text(json.dumps(run_info, indent=1))
+    cc = meta["norm_stats"].get("CC", {}).get("response")
+    if cc:
+        log(f"CC response in model units: (V - {cc['mean']:.1f} mV) / {cc['std']:.1f} mV")
     if ema_started:
         log(f"EMA of the weights (decay {ema.decay}) starts here, from the step-{step} weights")
+    k_support, support_mode, n_cand = meta["support_sweeps"], meta["support_mode"], cfg.get("support_candidates", 8)
+    if k_support:
+        log(f"each example gets {k_support} support window(s) from other sweeps of the same cell, "
+            + ("through a cell embedder "
+               f"({sum(p.numel() for p in model.cell_embedder.parameters()) / 1e6:.2f}M parameters, "
+               f"lr x{cfg.get('embedder_lr_mult', 1.0):g})" if support_mode == "embed" else "as extra rows"))
 
     workers = cfg["workers"]
     data = DataLoader(
         WindowBatches(shards, batch_size=bs, context_len=C, horizon=H, norm=cfg["norm"], seed=[cfg["seed"], step],
-                      clamp_modes=cfg["clamp_modes"], norm_stats=meta["norm_stats"]),
+                      clamp_modes=cfg["clamp_modes"], norm_stats=meta["norm_stats"], support_sweeps=k_support,
+                      support_mode=support_mode, support_candidates=n_cand),
         batch_size=None, num_workers=workers, pin_memory=True, persistent_workers=workers > 0,
         prefetch_factor=4 if workers else None)
     val_path = run_dir / "val_set.npz"
     if val_path.exists():
         val_w, val_r = load_eval_set(val_path, store)
+        val_support = load_eval_support(val_path, store) if k_support else None
         if val_w.shape[1] < C + H:
             p.error(f"{val_path} holds {val_w.shape[1]}-sample windows; context + horizon is now {C + H}")
+        if k_support and (val_support is None or val_support[1].shape[1] < k_support):
+            p.error(f"{val_path} has fewer than support_sweeps={k_support} support windows per window")
     else:
         val_w, val_r = eval_windows(store, cfg["eval_windows"], C + H, split="val", clamp_modes=cfg["clamp_modes"],
                                     seed=cfg["eval_seed"])
-        save_eval_set(val_path, store, val_w, val_r)
+        val_support = None
+        if k_support:   # its own rng, so the val windows are the same as a run without support
+            val_support = SupportSampler(store, C + H, split="val", clamp_modes=cfg["clamp_modes"]).sample(
+                np.random.default_rng([cfg["eval_seed"], SUPPORT_SEED]), val_r, k_support, n_cand)
+        save_eval_set(val_path, store, val_w, val_r, val_support)
     writer = SummaryWriter(run_dir / "tb", purge_step=step + 1 if ckpt else 0)
 
     def averaged():
@@ -167,10 +196,12 @@ def main() -> int:
         """Val metrics of the EMA weights; with eval_raw, also loss and CRPS of the raw weights."""
         raw = {}
         if ema and cfg.get("eval_raw", True):
-            df, extra = evaluate(model, cfg["norm"], store, val_w, val_r, C, H, batch_size=bs, loss_space=loss_space)
+            df, extra = evaluate(model, cfg["norm"], store, val_w, val_r, C, H, batch_size=bs, loss_space=loss_space,
+                                 support=val_support, support_mode=support_mode)
             raw = {f"raw_{k}": v for k, v in headline(df, extra["loss"]).items() if k in ("loss", "cc_crps")}
         with averaged():
-            df, extra = evaluate(model, cfg["norm"], store, val_w, val_r, C, H, batch_size=bs, loss_space=loss_space)
+            df, extra = evaluate(model, cfg["norm"], store, val_w, val_r, C, H, batch_size=bs, loss_space=loss_space,
+                                 support=val_support, support_mode=support_mode)
         head = headline(df, extra["loss"])
         for k, v in {**head, **raw}.items():
             writer.add_scalar(f"val/{k}", v, step)

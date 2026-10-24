@@ -5,8 +5,9 @@ import numpy as np
 from patchfm.data.shards import ShardStore
 import pytest
 
-from patchfm.model.windows import (RESP, STIM, WindowBatches, anchors, chronos2_batch, eval_windows, load_eval_set,
-                                   prepare, save_eval_set, to_physical)
+from patchfm.model.windows import (RESP, STIM, SupportSampler, WindowBatches, anchors, chronos2_batch, eval_windows,
+                                   load_eval_set, load_eval_support, prepare, prepare_support, range_stats, save_eval_set,
+                                   to_physical)
 
 C, H = 2048, 1024
 
@@ -124,3 +125,62 @@ def test_anchored_norm(pilot_shards):
     b = next(iter(WindowBatches(pilot_shards, batch_size=4, context_len=C, horizon=H, norm="anchored", seed=[0],
                                 clamp_modes=["CC"])))
     np.testing.assert_allclose(b["context"][RESP::2, -1], 0.0, atol=1e-6)
+
+
+def test_range_stats_map_the_vm_range_onto_unit_interval(pilot_shards):
+    store = ShardStore(pilot_shards)
+    st = range_stats(store.manifest["norm_stats"], [-140, 80])
+    assert st["CC"]["response"] == {"mean": -30.0, "std": 110.0}
+    assert st["CC"]["stimulus"] == store.manifest["norm_stats"]["CC"]["stimulus"]
+    assert store.manifest["norm_stats"]["CC"]["response"]["mean"] != -30.0           # input left untouched
+    w, rows = store.sample_windows(np.random.default_rng(5), 4, 1_000, clamp_modes=["CC"])
+    w[:, 0, RESP], w[:, 1, RESP] = -140.0, 80.0
+    x = prepare(ShardStore(pilot_shards, st), w, rows, "fixed")
+    np.testing.assert_allclose(x[:, :2, RESP], [[-1.0, 1.0]] * 4, atol=1e-6)
+
+
+def test_batch_layout_with_support(pilot_shards):
+    store = ShardStore(pilot_shards)
+    w, rows = store.sample_windows(np.random.default_rng(6), 3, C + H, clamp_modes=["CC"])
+    sw, sr = SupportSampler(store, C + H, clamp_modes=["CC"]).sample(np.random.default_rng(7), rows, k=2)
+    x, xs = prepare(store, w, rows, "fixed"), prepare_support(store, (sw, sr), "fixed", C, C + H)
+    b = chronos2_batch(x, C, H, xs)
+    assert b["context"].shape == (3 * 6, C) and (b["group_ids"] == np.repeat(np.arange(3), 6)).all()
+    target = np.isnan(b["future_covariates"][:, 0])
+    np.testing.assert_array_equal(np.flatnonzero(target), [1, 7, 13])        # one target response per group
+    np.testing.assert_array_equal(b["future_target"][target], x[:, C:, RESP])
+    assert np.isnan(b["future_target"][~target]).all() and not np.isnan(b["future_covariates"][~target]).any()
+    np.testing.assert_array_equal(b["context"][3::6], xs[:, 0, :C, RESP])    # first support's response, past...
+    np.testing.assert_array_equal(b["future_covariates"][3::6], xs[:, 0, C:, RESP])   # ...and future, both known
+    np.testing.assert_array_equal(chronos2_batch(x, C, H)["context"], b["context"].reshape(3, 6, C)[:, :2].reshape(6, C))
+
+
+def test_support_sampler(pilot_shards):
+    store = ShardStore(pilot_shards)
+    w, rows = store.sample_windows(np.random.default_rng(8), 12, C + H, clamp_modes=["CC"])
+    sampler = SupportSampler(store, C + H, clamp_modes=["CC"])
+    sw, sr = sampler.sample(np.random.default_rng(9), rows, k=1)
+    cell = store.sweeps.cell_idx.to_numpy()
+    assert (cell[sr[:, 0]] == cell[rows]).all() and (sr[:, 0] != rows).all()   # same cell, another sweep
+    sw2, sr2 = sampler.sample(np.random.default_rng(9), rows, k=1)
+    np.testing.assert_array_equal(sr, sr2)
+    np.testing.assert_array_equal(sw, sw2)
+    one = sampler.sample(np.random.default_rng(9), rows, k=1, candidates=1)[0]
+    assert (np.ptp(sw[:, 0, :, STIM], axis=1) >= np.ptp(one[:, 0, :, STIM], axis=1)).all()   # most-varied of 8
+
+
+def test_support_leaves_target_windows_unchanged(pilot_shards, tmp_path):
+    kw = dict(batch_size=4, context_len=C, horizon=H, norm="fixed", seed=[0, 0], clamp_modes=["CC"])
+    plain = next(iter(WindowBatches(pilot_shards, **kw)))
+    with_support = next(iter(WindowBatches(pilot_shards, support_sweeps=1, **kw)))
+    np.testing.assert_array_equal(plain["rows"], with_support["rows"])
+    np.testing.assert_array_equal(plain["context"], with_support["context"].reshape(4, 4, C)[:, :2].reshape(8, C))
+    store = ShardStore(pilot_shards)
+    w, rows = eval_windows(store, 6, C + H, split="train", seed=3)
+    sup = SupportSampler(store, C + H, split="train").sample(np.random.default_rng(1), rows, k=1)
+    save_eval_set(tmp_path / "v.npz", store, w, rows, sup)
+    sw, sr = load_eval_support(tmp_path / "v.npz", store)
+    np.testing.assert_allclose(sw, sup[0], atol=0.07)                 # stored as float16
+    np.testing.assert_array_equal(sr, sup[1])
+    save_eval_set(tmp_path / "plain.npz", store, w, rows)
+    assert load_eval_support(tmp_path / "plain.npz", store) is None
