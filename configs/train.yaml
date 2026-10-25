@@ -1,15 +1,16 @@
 # Fine-tune Chronos-2 as a stim->response model (scripts/train.py). Output: $PATCHFM_RUNS_ROOT/<run_name>/
-run_name: c2_ft_v4
+run_name: c2_ft_v5
 shards: v1_25k_f16
 model: amazon/chronos-2        # autogluon/chronos-2-small (28M) for smoke runs and A/Bs
 norm: fixed                    # fixed: manifest train stats per clamp mode | anchored: fixed, response relative to its last context value | instance: Chronos-2's per-row scaling
 response_range_mV: null        # e.g. [-140, 80]: map this Vm range onto [-1, 1] instead of the manifest's mean/std (zero at -30 mV, not -60.8)
 loss_space: linear             # linear: quantile loss in model input units (mV / std), proportional to CRPS | arcsinh: Chronos-2's own, which squashes spike peaks ~5x
 clamp_modes: [CC, I0]          # VC later
-support_sweeps: 0              # windows from other sweeps of the same cell, for cell context
+spike_frac: 0.25               # share of each batch drawn among windows with a spike in the horizon (~9% have one naturally); 0.5 cost quiet windows ~10% CRPS
+support_sweeps: 4              # windows from other sweeps of the same cell, for cell context (0 = off)
 support_mode: embed            # embed: through a small cell embedder (cheap) | rows: as extra Chronos-2 rows (~2x compute per support)
-support_candidates: 8          # each support window is the most stimulus-varied of this many draws
-embedder_lr_mult: 20           # the embedder trains from scratch: lr x this (50 on chronos-2-small gave one unstable eval)
+support_candidates: 4          # each support window is the most stimulus-varied of this many draws
+embedder_lr_mult: 50           # the embedder trains from scratch: lr x this (5e-4 here; the chronos-2-small A/Bs used 1e-3)
 context_len: 4096              # 164 ms at 25 kHz (pretrained max 8192)
 horizon: 4096                  # response to the next 164 ms of stimulus, in one pass (pretrained max 1024)
 
@@ -20,7 +21,7 @@ min_lr_frac: 0.1               # cosine decay to lr * min_lr_frac
 warmup_steps: 1000             # from amazon/chronos-2; ~200 when continuing from a fine-tuned checkpoint
 weight_decay: 0.01
 grad_clip: 1.0
-max_steps: 50000               # optimizer steps
+max_steps: 20000               # optimizer steps; ~6 h with chronos-2
 ema_decay: 0.999               # val evals, best/ and snapshots/ use this moving average of the weights (~last 1000 steps); 0 = off
 eval_raw: true                 # with EMA, also log val loss + CRPS of the raw weights (adds ~12 s per eval)
 

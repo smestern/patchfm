@@ -31,6 +31,7 @@ import pandas as pd
 import torch
 
 from patchfm.data.shards import ShardStore
+from patchfm.model.metrics import detect_spikes
 
 STIM, RESP = 0, 1
 PATCH = 16  # Chronos-2 input/output patch size
@@ -89,6 +90,40 @@ def to_physical(store: ShardStore, x: np.ndarray, rows: np.ndarray, norm: str, c
     mean, std = _loc_scale(store, rows, norm, anchor)
     shape = (-1,) + (1,) * (x.ndim - 1)
     return x * std[:, channel].reshape(shape) + mean[:, channel].reshape(shape)
+
+
+def has_spike(store: ShardStore, windows: np.ndarray, context_len: int) -> np.ndarray:
+    """[n] bool: at least one spike (metrics.spike_excursions) in each window's horizon. CC/I0 windows in mV."""
+    horizon = windows[:, context_len:, RESP]
+    out = horizon.max(axis=1) >= -10.0                     # a spike peaks >= 10 mV above the -20 mV threshold
+    for i in np.flatnonzero(out):
+        out[i] = detect_spikes(horizon[i], store.rate_hz).size > 0
+    return out
+
+
+def sample_with_spikes(store: ShardStore, rng: np.random.Generator, n: int, length: int, context_len: int,
+                       spike_frac: float, max_rounds: int = 200, **filters) -> tuple[np.ndarray, np.ndarray]:
+    """n windows like store.sample_windows, but round(spike_frac * n) of them drawn among windows with a
+    spike in the horizon (rejection sampling; ~9% of training windows have one). The rest are ordinary
+    draws, so the natural mix stays in the batch."""
+    k = int(round(spike_frac * n))
+    w, rows = store.sample_windows(rng, n - k, length, **filters)
+    if k == 0:
+        return w, rows
+    got_w, got_r, have = [], [], 0
+    for _ in range(max_rounds):
+        cw, cr = store.sample_windows(rng, 4 * k, length, **filters)
+        keep = has_spike(store, cw, context_len)
+        got_w.append(cw[keep])
+        got_r.append(cr[keep])
+        have += int(keep.sum())
+        if have >= k:
+            break
+    sw, sr = np.concatenate(got_w)[:k], np.concatenate(got_r)[:k]
+    if len(sr) < k:                                        # a split without enough spikes: top up with ordinary draws
+        fw, fr = store.sample_windows(rng, k - len(sr), length, **filters)
+        sw, sr = np.concatenate([sw, fw]), np.concatenate([sr, fr])
+    return np.concatenate([w, sw]), np.concatenate([rows, sr])
 
 
 def chronos2_batch(x: np.ndarray, context_len: int, horizon: int, support: np.ndarray | None = None,
@@ -246,16 +281,18 @@ class WindowBatches(torch.utils.data.IterableDataset):
     so a resumed run doesn't replay the same windows. norm_stats overrides the manifest's (ShardStore).
     support_sweeps adds that many windows from other sweeps of each target's cell (SupportSampler,
     best of support_candidates draws each), as rows or for the cell embedder (support_mode), drawn
-    from a separate rng so the target windows are the same as without support.
+    from a separate rng so the target windows are the same as without support. spike_frac of each
+    batch is drawn among windows with a spike in the horizon (sample_with_spikes).
     """
 
     def __init__(self, root, *, batch_size: int, context_len: int, horizon: int, norm: str,
                  seed, split="train", clamp_modes=None, heldout: bool | None = False, norm_stats: dict | None = None,
-                 support_sweeps: int = 0, support_mode: str = "rows", support_candidates: int = 8):
+                 support_sweeps: int = 0, support_mode: str = "rows", support_candidates: int = 8,
+                 spike_frac: float = 0.0):
         super().__init__()
         self.root, self.batch_size, self.norm, self.norm_stats = root, batch_size, norm, norm_stats
         self.context_len, self.horizon, self.support_sweeps = context_len, horizon, support_sweeps
-        self.support_mode, self.support_candidates = support_mode, support_candidates
+        self.support_mode, self.support_candidates, self.spike_frac = support_mode, support_candidates, spike_frac
         self.seed = [int(s) for s in np.atleast_1d(seed)]
         self.split, self.clamp_modes, self.heldout = split, clamp_modes, heldout
 
@@ -269,8 +306,8 @@ class WindowBatches(torch.utils.data.IterableDataset):
             sampler = SupportSampler(store, length, split=self.split, clamp_modes=self.clamp_modes, heldout=self.heldout)
             rng_support = np.random.default_rng([*self.seed, worker, SUPPORT_SEED])
         while True:
-            w, rows = store.sample_windows(rng, self.batch_size, length, split=self.split,
-                                           clamp_modes=self.clamp_modes, heldout=self.heldout)
+            w, rows = sample_with_spikes(store, rng, self.batch_size, length, self.context_len, self.spike_frac,
+                                         split=self.split, clamp_modes=self.clamp_modes, heldout=self.heldout)
             support = None
             if self.support_sweeps:
                 support = prepare_support(store, sampler.sample(rng_support, rows, self.support_sweeps,

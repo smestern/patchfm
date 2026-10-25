@@ -112,7 +112,8 @@ def main() -> int:
     meta.update(base_model=cfg["model"], shards_version=store.manifest["version"], context_len=C, horizon=H,
                 clamp_modes=cfg["clamp_modes"], loss_space=loss_space, ema_decay=cfg.get("ema_decay", 0),
                 support_sweeps=cfg.get("support_sweeps", 0), support_mode=cfg.get("support_mode", "rows"),
-                support_candidates=cfg.get("support_candidates", 8), run=str(run_dir))
+                support_candidates=cfg.get("support_candidates", 8), spike_frac=cfg.get("spike_frac", 0.0),
+                run=str(run_dir))
     if meta["support_sweeps"] and meta["support_mode"] == "embed" and not hasattr(model, "cell_embedder"):
         attach_cell_embedder(model)   # a checkpoint that has one brings it along (load_model)
     model.train()
@@ -157,6 +158,8 @@ def main() -> int:
     if ema_started:
         log(f"EMA of the weights (decay {ema.decay}) starts here, from the step-{step} weights")
     k_support, support_mode, n_cand = meta["support_sweeps"], meta["support_mode"], cfg.get("support_candidates", 8)
+    if meta["spike_frac"]:
+        log(f"{meta['spike_frac']:.0%} of each batch is drawn among windows with a spike in the horizon")
     if k_support:
         log(f"each example gets {k_support} support window(s) from other sweeps of the same cell, "
             + ("through a cell embedder "
@@ -167,7 +170,7 @@ def main() -> int:
     data = DataLoader(
         WindowBatches(shards, batch_size=bs, context_len=C, horizon=H, norm=cfg["norm"], seed=[cfg["seed"], step],
                       clamp_modes=cfg["clamp_modes"], norm_stats=meta["norm_stats"], support_sweeps=k_support,
-                      support_mode=support_mode, support_candidates=n_cand),
+                      support_mode=support_mode, support_candidates=n_cand, spike_frac=meta["spike_frac"]),
         batch_size=None, num_workers=workers, pin_memory=True, persistent_workers=workers > 0,
         prefetch_factor=4 if workers else None)
     val_path = run_dir / "val_set.npz"

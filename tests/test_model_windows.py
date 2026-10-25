@@ -6,8 +6,8 @@ from patchfm.data.shards import ShardStore
 import pytest
 
 from patchfm.model.windows import (RESP, STIM, SupportSampler, WindowBatches, anchors, chronos2_batch, eval_windows,
-                                   load_eval_set, load_eval_support, prepare, prepare_support, range_stats, save_eval_set,
-                                   to_physical)
+                                   has_spike, load_eval_set, load_eval_support, prepare, prepare_support, range_stats,
+                                   sample_with_spikes, save_eval_set, to_physical)
 
 C, H = 2048, 1024
 
@@ -184,3 +184,21 @@ def test_support_leaves_target_windows_unchanged(pilot_shards, tmp_path):
     np.testing.assert_array_equal(sr, sup[1])
     save_eval_set(tmp_path / "plain.npz", store, w, rows)
     assert load_eval_support(tmp_path / "plain.npz", store) is None
+
+
+def test_spike_oversampling(pilot_shards):
+    """Half of each batch comes from windows with a spike in the horizon; the other half are ordinary draws."""
+    store = ShardStore(pilot_shards)
+    rng = np.random.default_rng(10)
+    natural = has_spike(store, store.sample_windows(rng, 200, C + H, clamp_modes=["CC"])[0], C).mean()
+    if natural == 0:
+        pytest.skip("no spikes in the pilot shards' CC windows")
+    w, rows = sample_with_spikes(store, rng, 16, C + H, C, 0.5, clamp_modes=["CC"])
+    assert w.shape == (16, C + H, 2) and rows.shape == (16,)
+    assert has_spike(store, w[8:], C).all()                                    # the drawn-for-spikes half
+    assert has_spike(store, w, C).mean() >= 0.5 > natural
+    np.testing.assert_array_equal(sample_with_spikes(store, np.random.default_rng(3), 4, C + H, C, 0.0)[1],
+                                  store.sample_windows(np.random.default_rng(3), 4, C + H)[1])   # off = as before
+    b = next(iter(WindowBatches(pilot_shards, batch_size=8, context_len=C, horizon=H, norm="fixed", seed=[0],
+                                clamp_modes=["CC"], spike_frac=0.5)))
+    assert b["context"].shape == (16, C)
