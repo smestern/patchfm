@@ -54,12 +54,12 @@ def lr_factor(cfg: dict):
 
 
 def param_groups(model, weight_decay: float, lr: float | None = None, embedder_lr_mult: float = 1.0) -> list[dict]:
-    """No weight decay on norms, biases and token embeddings. A cell embedder (trained from scratch,
-    unlike the pretrained backbone) gets its own groups at lr * embedder_lr_mult."""
+    """No weight decay on norms, biases and token embeddings. A cell embedder and a spike head (trained from
+    scratch, unlike the pretrained backbone) get their own groups at lr * embedder_lr_mult."""
     groups = {}
     for name, p in model.named_parameters():
         if p.requires_grad:
-            new = name.startswith("cell_embedder.")
+            new = name.startswith(("cell_embedder.", "spike_head."))
             groups.setdefault((new, p.ndim >= 2 and not name.startswith("shared")), []).append(p)
     out = []   # backbone decay / no decay first, in that order, so saved optimizer states still line up
     for new, decays in ((False, True), (False, False), (True, True), (True, False)):
@@ -330,7 +330,10 @@ def plot_progress(hist: pd.DataFrame, out: Path, title: str, grad_clip: float | 
     a.set_title("grad norm")
     a = ax[1, 0]
     line(a, va, "cc_gamma", color="C0", marker="o", ms=3, label="coincidence factor")
-    a.set_ylim(-0.1, 1)
+    line(a, va, "cc_vr", color="C2", marker="D", ms=3, label="van Rossum / no-spike forecast (lower is better)")
+    line(a, va, "cc_rate_vr", color="C3", marker="D", ms=3, label="spike head: van Rossum / no-spike")
+    line(a, va, "cc_emd", color="C4", marker="^", ms=3, label="earth mover's / no-spike (timing only)")
+    a.set_ylim(-0.1, 1.2)
     a.set_title("val spike timing, whole horizon (median)")
     if "cc_spike_count_err" in va:
         b = a.twinx()
@@ -338,7 +341,10 @@ def plot_progress(hist: pd.DataFrame, out: Path, title: str, grad_clip: float | 
         b.set_ylabel("|count error|, spikes per window", color="C1")
     a = ax[1, 1]
     line(a, va, "cc_gamma_early", color="C0", marker="o", ms=3, label="coincidence factor")
-    a.set_ylim(-0.1, 1)
+    line(a, va, "cc_vr_early", color="C2", marker="D", ms=3, label="van Rossum / no-spike forecast (lower is better)")
+    line(a, va, "cc_rate_vr_early", color="C3", marker="D", ms=3, label="spike head: van Rossum / no-spike")
+    line(a, va, "cc_emd_early", color="C4", marker="^", ms=3, label="earth mover's / no-spike (timing only)")
+    a.set_ylim(-0.1, 1.2)
     a.set_title("val spikes, first 20 ms (median)")
     if "cc_peak_err_early" in va and va.cc_peak_err_early.notna().any():
         b = a.twinx()

@@ -40,7 +40,7 @@ def test_forward_on_pilot_batch(pilot_shards, norm):
     model, meta = small(norm)
     assert meta["norm"] == norm and isinstance(model.instance_norm, FixedNorm) == (norm in PRENORMALIZED)
     with torch.no_grad():
-        loss, q = forward(model.eval(), pilot_batch(pilot_shards, norm))
+        loss, q, _ = forward(model.eval(), pilot_batch(pilot_shards, norm))
     assert torch.isfinite(loss) and q.shape == (4, len(model.chronos_config.quantiles), H)
     assert torch.isfinite(q).all()
 
@@ -53,7 +53,7 @@ def test_a_few_steps_fit_one_batch(pilot_shards, loss_space):
     model.eval()   # no dropout, so the loss on a fixed batch is deterministic
     losses = []
     for _ in range(10):
-        loss, _ = forward(model, b, loss_space)
+        loss, _, _ = forward(model, b, loss_space)
         loss.backward()
         opt.step()
         opt.zero_grad()
@@ -77,8 +77,8 @@ def test_quantile_loss_matches_chronos2_in_arcsinh_space(pilot_shards):
     model, _ = small("fixed")
     b = pilot_batch(pilot_shards, "fixed")
     with torch.no_grad():
-        ours, q = forward(model.eval(), b, "arcsinh")
-        lin, q_lin = forward(model, b, "linear")
+        ours, q, _ = forward(model.eval(), b, "arcsinh")
+        lin, q_lin, _ = forward(model, b, "linear")
     target = b["future_target"][1::2]
     torch.testing.assert_close(q, q_lin)
     torch.testing.assert_close(quantile_loss(torch.arcsinh(q), torch.arcsinh(target), model.quantiles), ours,
@@ -111,8 +111,8 @@ def test_forward_with_support(pilot_shards):
     x = prepare(store, w, rows, "fixed", C)
     b = to_device(chronos2_batch(x, C, H, prepare_support(store, sup, "fixed", C, C + H)), DEVICE)
     with torch.no_grad():
-        lin, q = forward(model.eval(), b, "linear")
-        arc, q2 = forward(model, b, "arcsinh")
+        lin, q, _ = forward(model.eval(), b, "linear")
+        arc, q2, _ = forward(model, b, "arcsinh")
     assert q.shape == (4, len(model.chronos_config.quantiles), H) and torch.isfinite(q).all()
     torch.testing.assert_close(q, q2)
     torch.testing.assert_close(lin, quantile_loss(q, torch.as_tensor(x[:, C:, 1], device=DEVICE), model.quantiles))

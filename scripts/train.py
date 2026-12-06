@@ -43,6 +43,8 @@ from torch.utils.tensorboard import SummaryWriter
 from patchfm import paths
 from patchfm.data.shards import ShardStore, _git_commit
 from patchfm.model.cell_embedder import attach_cell_embedder
+from patchfm.model.spike_emd import SpikeEMD
+from patchfm.model.spike_head import attach_spike_head
 from patchfm.model.chronos2 import META_FILE, forward, load_model, save_model, to_device
 from patchfm.model.evaluate import evaluate, headline, plot_examples
 from patchfm.model.training import (EMA, History, Stopper, deadline, find_last, load_train_state, load_yaml,
@@ -113,9 +115,18 @@ def main() -> int:
                 clamp_modes=cfg["clamp_modes"], loss_space=loss_space, ema_decay=cfg.get("ema_decay", 0),
                 support_sweeps=cfg.get("support_sweeps", 0), support_mode=cfg.get("support_mode", "rows"),
                 support_candidates=cfg.get("support_candidates", 8), spike_frac=cfg.get("spike_frac", 0.0),
+                spike_weight=cfg.get("spike_weight", 0.0), spike_tau_ms=cfg.get("spike_tau_ms", 5.0),
+                spike_emd=SpikeEMD(weight=cfg.get("spike_emd_weight", 0.0), theta_mV=cfg.get("spike_emd_theta_mV", 0.0),
+                                   width_mV=cfg.get("spike_emd_width_mV", 5.0),
+                                   rearm_mV=cfg.get("spike_emd_rearm_mV", 20.0), dt_ms=1e3 / store.rate_hz).to_dict(),
                 run=str(run_dir))
+    spike_emd = SpikeEMD(**meta["spike_emd"])
     if meta["support_sweeps"] and meta["support_mode"] == "embed" and not hasattr(model, "cell_embedder"):
         attach_cell_embedder(model)   # a checkpoint that has one brings it along (load_model)
+    if meta["spike_weight"] and not hasattr(model, "spike_head"):
+        attach_spike_head(model, store.rate_hz, tau_ms=meta["spike_tau_ms"])
+    if hasattr(model, "spike_head"):
+        model.spike_head.loss_weight = meta["spike_weight"]
     model.train()
     opt = torch.optim.AdamW(param_groups(model, cfg["weight_decay"], cfg["lr"], cfg.get("embedder_lr_mult", 1.0)),
                             lr=cfg["lr"], fused=True)
@@ -160,6 +171,12 @@ def main() -> int:
     k_support, support_mode, n_cand = meta["support_sweeps"], meta["support_mode"], cfg.get("support_candidates", 8)
     if meta["spike_frac"]:
         log(f"{meta['spike_frac']:.0%} of each batch is drawn among windows with a spike in the horizon")
+    if meta["spike_weight"]:
+        log(f"spike head ({sum(p.numel() for p in model.spike_head.parameters()) / 1e6:.2f}M parameters): "
+            f"van Rossum loss (tau {model.spike_head.tau / (store.rate_hz * 1e-3):g} ms) x {meta['spike_weight']:g}")
+    if spike_emd.weight:
+        log(f"spike EMD loss on the median (spike-ms) x {spike_emd.weight:g}: soft spikes at {spike_emd.theta_mV:g} mV "
+            f"(width {spike_emd.width_mV:g} mV, rearm {spike_emd.rearm_mV:g} mV below)")
     if k_support:
         log(f"each example gets {k_support} support window(s) from other sweeps of the same cell, "
             + ("through a cell embedder "
@@ -170,7 +187,8 @@ def main() -> int:
     data = DataLoader(
         WindowBatches(shards, batch_size=bs, context_len=C, horizon=H, norm=cfg["norm"], seed=[cfg["seed"], step],
                       clamp_modes=cfg["clamp_modes"], norm_stats=meta["norm_stats"], support_sweeps=k_support,
-                      support_mode=support_mode, support_candidates=n_cand, spike_frac=meta["spike_frac"]),
+                      support_mode=support_mode, support_candidates=n_cand, spike_frac=meta["spike_frac"],
+                      spike_train=hasattr(model, "spike_head"), spike_emd=bool(spike_emd.weight)),
         batch_size=None, num_workers=workers, pin_memory=True, persistent_workers=workers > 0,
         prefetch_factor=4 if workers else None)
     val_path = run_dir / "val_set.npz"
@@ -200,11 +218,11 @@ def main() -> int:
         raw = {}
         if ema and cfg.get("eval_raw", True):
             df, extra = evaluate(model, cfg["norm"], store, val_w, val_r, C, H, batch_size=bs, loss_space=loss_space,
-                                 support=val_support, support_mode=support_mode)
+                                 support=val_support, support_mode=support_mode, spike_emd=spike_emd)
             raw = {f"raw_{k}": v for k, v in headline(df, extra["loss"]).items() if k in ("loss", "cc_crps")}
         with averaged():
             df, extra = evaluate(model, cfg["norm"], store, val_w, val_r, C, H, batch_size=bs, loss_space=loss_space,
-                                 support=val_support, support_mode=support_mode)
+                                 support=val_support, support_mode=support_mode, spike_emd=spike_emd)
         head = headline(df, extra["loss"])
         for k, v in {**head, **raw}.items():
             writer.add_scalar(f"val/{k}", v, step)
@@ -229,6 +247,7 @@ def main() -> int:
     it = iter(data)
     t_log, paused, n_micro = time.time(), 0.0, 0
     loss_sum = torch.zeros((), device="cuda")
+    part_sums: dict[str, torch.Tensor] = {}   # the loss's terms (forward's parts), for the log
     bad_steps, gn = 0, torch.zeros(())
     total_mem = torch.cuda.get_device_properties(0).total_memory
     reason = None
@@ -238,10 +257,13 @@ def main() -> int:
         while step < cfg["max_steps"] and not stopper.check():
             for _ in range(accum):
                 b = to_device(next(it), "cuda")
+                parts = {}
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    loss, _ = forward(model, b, loss_space)
+                    loss, _, _ = forward(model, b, loss_space, spike_emd, parts)
                 (loss / accum).backward()
                 loss_sum += loss.detach()
+                for k, v in parts.items():
+                    part_sums[k] = part_sums.get(k, 0.0) + v
                 n_micro += 1
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])
             if torch.isfinite(gn):
@@ -267,6 +289,8 @@ def main() -> int:
                 dt = time.time() - t_log - paused
                 vals = {"loss": float(loss_sum) / n_micro, "lr": sched.get_last_lr()[0], "grad_norm": float(gn),
                         "windows_per_s": n_micro * bs / dt, "peak_mem_gib": torch.cuda.max_memory_allocated() / 2**30}
+                if len(part_sums) > 1:   # quantile alone is the loss
+                    vals.update({f"loss_{k}": float(v) / n_micro for k, v in part_sums.items()})
                 for k, v in vals.items():
                     writer.add_scalar(f"train/{k}", v, step)
                 history.add("train", step, **vals)
@@ -274,6 +298,7 @@ def main() -> int:
                     f"{vals['windows_per_s']:.0f} win/s {dt / (n_micro / accum):.2f} s/step")
                 t_log, paused, n_micro = time.time(), 0.0, 0
                 loss_sum.zero_()
+                part_sums.clear()
             t0 = time.time()
             if step % cfg["eval_every"] == 0 or step == cfg["max_steps"]:
                 head = run_eval()

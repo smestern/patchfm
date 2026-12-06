@@ -31,7 +31,7 @@ import pandas as pd
 import torch
 
 from patchfm.data.shards import ShardStore
-from patchfm.model.metrics import detect_spikes
+from patchfm.model.metrics import detect_spikes, dvdt_spikes
 
 STIM, RESP = 0, 1
 PATCH = 16  # Chronos-2 input/output patch size
@@ -273,6 +273,28 @@ def prepare_support(store: ShardStore, support: tuple[np.ndarray, np.ndarray], n
     return prepare(store, w[:, :, :length].reshape(n * k, length, 2), r.ravel(), norm, context_len).reshape(n, k, length, 2)
 
 
+def spike_trains(store: ShardStore, windows: np.ndarray, rows: np.ndarray, context_len: int) -> np.ndarray:
+    """[n, H] float32 targets for a spike head: 1 at each spike peak (metrics.dvdt_spikes, on the horizon as the
+    metrics detect them) in CC/I0 windows in mV, and rows of NaN for other clamp modes."""
+    horizon = windows[:, context_len:, RESP]
+    out = np.zeros(horizon.shape, np.float32)
+    cc = np.isin(store.sweeps["clamp_mode"].to_numpy()[rows], ["CC", "I0"])
+    out[~cc] = np.nan
+    for i in np.flatnonzero(cc & (horizon.max(axis=1) >= -30.0)):     # dvdt_spikes' min_peak_mV
+        out[i, dvdt_spikes(horizon[i], store.rate_hz)[1]] = 1.0
+    return out
+
+
+def response_loc_scale(store: ShardStore, windows: np.ndarray, rows: np.ndarray, norm: str,
+                       context_len: int) -> np.ndarray:
+    """[n, 2] float32 (loc, scale) taking the response from model units back to mV (as to_physical) in CC/I0
+    windows, NaN for other clamp modes: for the spike_emd loss, whose soft spikes are defined in mV."""
+    mean, std = _loc_scale(store, rows, norm, anchors(windows, context_len) if norm == "anchored" else None)
+    out = np.stack([mean[:, RESP], std[:, RESP]], axis=-1).astype(np.float32)
+    out[~np.isin(store.sweeps["clamp_mode"].to_numpy()[rows], ["CC", "I0"])] = np.nan
+    return out
+
+
 class WindowBatches(torch.utils.data.IterableDataset):
     """Endless random batches (sampled uniformly over recorded time) for training.
 
@@ -282,17 +304,20 @@ class WindowBatches(torch.utils.data.IterableDataset):
     support_sweeps adds that many windows from other sweeps of each target's cell (SupportSampler,
     best of support_candidates draws each), as rows or for the cell embedder (support_mode), drawn
     from a separate rng so the target windows are the same as without support. spike_frac of each
-    batch is drawn among windows with a spike in the horizon (sample_with_spikes).
+    batch is drawn among windows with a spike in the horizon (sample_with_spikes). With spike_train,
+    batches carry the horizon's spike trains (spike_trains) for a spike head's loss; with spike_emd, the response's
+    loc/scale to mV (response_loc_scale) for the spike_emd loss.
     """
 
     def __init__(self, root, *, batch_size: int, context_len: int, horizon: int, norm: str,
                  seed, split="train", clamp_modes=None, heldout: bool | None = False, norm_stats: dict | None = None,
                  support_sweeps: int = 0, support_mode: str = "rows", support_candidates: int = 8,
-                 spike_frac: float = 0.0):
+                 spike_frac: float = 0.0, spike_train: bool = False, spike_emd: bool = False):
         super().__init__()
         self.root, self.batch_size, self.norm, self.norm_stats = root, batch_size, norm, norm_stats
         self.context_len, self.horizon, self.support_sweeps = context_len, horizon, support_sweeps
         self.support_mode, self.support_candidates, self.spike_frac = support_mode, support_candidates, spike_frac
+        self.spike_train, self.spike_emd = spike_train, spike_emd
         self.seed = [int(s) for s in np.atleast_1d(seed)]
         self.split, self.clamp_modes, self.heldout = split, clamp_modes, heldout
 
@@ -315,5 +340,9 @@ class WindowBatches(torch.utils.data.IterableDataset):
                                           self.norm, self.context_len, length)
             batch = chronos2_batch(prepare(store, w, rows, self.norm, self.context_len), self.context_len, self.horizon,
                                    support, self.support_mode)
+            if self.spike_train:
+                batch["spike_train"] = spike_trains(store, w, rows, self.context_len)
+            if self.spike_emd:
+                batch["resp_loc_scale"] = response_loc_scale(store, w, rows, self.norm, self.context_len)
             batch["rows"] = rows
             yield batch

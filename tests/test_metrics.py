@@ -2,10 +2,11 @@
 
 import numpy as np
 import pytest
+from scipy.signal import find_peaks
 
 from patchfm.data.shards import ShardStore
-from patchfm.model.metrics import (coincidence_factor, crps, detect_spikes, peak_shortfall, spike_excursions,
-                                   spike_mask, window_metrics)
+from patchfm.model.metrics import (coincidence_factor, crps, detect_spikes, dvdt_spikes, peak_shortfall,
+                                   spike_excursions, spike_mask, van_rossum, window_metrics)
 from patchfm.model.windows import RESP
 
 
@@ -58,7 +59,8 @@ def test_coincidence_factor(spiking):
 
 
 def test_depolarization_block_is_not_a_spike(pilot_shards):
-    """Some pilot 000008 sweeps sit above -20 mV for a whole large step (~600 ms)."""
+    """Some pilot 000008 sweeps sit above -20 mV for a whole large step (~600 ms): depolarization block, or a
+    spike train on a plateau (test_dvdt_spikes_on_a_plateau). spike_excursions counts neither."""
     store = ShardStore(pilot_shards)
     s = store.sweeps
     rate = store.rate_hz
@@ -100,6 +102,8 @@ def test_crps_and_window_metrics(spiking):
     assert (low.above_q90 == 1).all() and (low.below_q10 == 0).all() and (low.coverage_80 == 0).all()
     assert (m.n_spikes_true == m.n_spikes_pred).all()
     assert ((m.gamma == 1) | m.gamma.isna()).all()
+    assert (m.vr == 0).all() and (m.vr_early == 0).all()
+    assert (m.emd == 0).all() and (m.emd_early == 0).all()
 
 
 def test_early_spike_metrics(spiking):
@@ -114,7 +118,11 @@ def test_early_spike_metrics(spiking):
     perfect = np.repeat(target[:, None], 3, axis=1)
     m = window_metrics(target, perfect, q, np.array(["CC"]), rate)
     assert m.gamma_early[0] == pytest.approx(1.0) and m.peak_err_early[0] == pytest.approx(0.0)
+    assert m.vr_early[0] == 0 and m.vr[0] == 0 and m.vr_early_none[0] >= 1 and m.vr_none[0] >= m.vr_early_none[0]
+    assert m.emd_early[0] == 0 and m.emd[0] == 0 and m.emd_early_none[0] > 0 and m.emd_none[0] > 0
     m = window_metrics(target, np.full_like(perfect, -65.0), q, np.array(["CC"]), rate)
+    assert m.vr[0] == pytest.approx(m.vr_none[0]) and m.vr_early[0] == pytest.approx(m.vr_early_none[0])
+    assert m.emd[0] == pytest.approx(m.emd_none[0]) and m.emd_early[0] == pytest.approx(m.emd_early_none[0])
     e_on, e_off = spike_excursions(target[0, :int(20e-3 * rate)], rate)
     peaks = [target[0, a:b].max() for a, b in zip(e_on, e_off)]
     assert m.gamma_early[0] == 0.0 and m.peak_err_early[0] == pytest.approx(np.mean(peaks) + 65.0, rel=1e-5)
@@ -123,3 +131,102 @@ def test_early_spike_metrics(spiking):
     assert peak_shortfall(target[0], np.roll(target[0], int(1e-3 * rate)), e_on, e_off, pad) == pytest.approx(0.0)
     assert peak_shortfall(target[0], target[0] - 10, e_on, e_off, pad) == pytest.approx(10.0)
     assert np.isnan(peak_shortfall(target[0], target[0], e_on[:0], e_off[:0], pad))
+    late = np.roll(perfect, int(1e-3 * rate), axis=-1)               # every spike 1 ms late
+    m = window_metrics(target, late, q, np.array(["CC"]), rate)
+    assert m.emd[0] == pytest.approx(1.0, abs=0.05)
+
+
+def test_dvdt_spikes_find_threshold_spikes(spiking):
+    v, rate = spiking
+    on, off = spike_excursions(v, rate)
+    th, pk = dvdt_spikes(v, rate)
+    for a, b in zip(on, off):
+        assert np.abs(pk - (a + np.argmax(v[a:b]))).min() <= 1e-3 * rate
+    assert (th < pk).all() and (pk - th <= 5e-3 * rate).all() and (v[pk] - v[th] >= 10).all()
+
+
+def test_dvdt_spikes_on_a_plateau(pilot_shards):
+    """Pilot 000008 sweeps at high currents fire whole trains without falling back below -20 mV in between, which
+    spike_excursions can't see: every sharp peak above 0 mV in such a stretch is a dvdt spike."""
+    store = ShardStore(pilot_shards)
+    s = store.sweeps
+    rate = store.rate_hz
+    n_trains = 0
+    for i in s.index[(s.clamp_mode == "CC") & (s.response_max > 0)]:
+        v = store.sweep(i)[:, RESP].astype(np.float64)
+        above = np.r_[False, v >= -20, False]
+        starts, ends = np.flatnonzero(~above[:-1] & above[1:]), np.flatnonzero(above[:-1] & ~above[1:])
+        pk = dvdt_spikes(v, rate)[1]
+        for a, b in zip(starts, ends):
+            sharp = a + find_peaks(v[a:b], prominence=20, width=(None, 4e-3 * rate))[0]   # ~2.8 ms in 000008
+            sharp = sharp[v[sharp] > 0]
+            if b - a < 100e-3 * rate or sharp.size < 5:
+                continue
+            n_trains += 1
+            for x in sharp:
+                assert np.abs(pk - x).min() <= 1e-3 * rate
+    if n_trains == 0:
+        pytest.skip("no spike train on a plateau in the pilot shards")
+
+
+def test_dvdt_spikes_ignore_depolarization_block(pilot_shards):
+    """Flat stretches above -20 mV (depolarization block after a few spikes) hold no dvdt spikes. Fast spikelets
+    of 10-15 mV as the block sets in do count, as they would with ipfx (pilot sweep 76 at 110 ms)."""
+    store = ShardStore(pilot_shards)
+    s = store.sweeps
+    rate = store.rate_hz
+    w, step = int(50e-3 * rate), int(10e-3 * rate)
+    n_flat = 0
+    for i in s.index[(s.clamp_mode == "CC") & (s.response_max > -20)]:
+        v = store.sweep(i)[:, RESP].astype(np.float64)
+        pk = dvdt_spikes(v, rate)[1]
+        for a in range(0, v.size - w, step):
+            seg = v[a:a + w]
+            if seg.min() > -20 and np.ptp(seg) < 10:
+                n_flat += 1
+                assert not ((pk >= a) & (pk < a + w)).any()
+    if n_flat == 0:
+        pytest.skip("no depolarization block in the pilot shards")
+
+
+def test_charging_at_a_large_step_is_not_a_spike(pilot_shards):
+    """At a large current step the membrane charges fast enough to cross 20 mV/ms and runs straight into the first
+    spike; that charge peaked near -25 mV, at the next crossing, before peaks had to be followed by a fall."""
+    store = ShardStore(pilot_shards)
+    s = store.sweeps
+    for i in s.index[s.clamp_mode == "CC"]:
+        v = store.sweep(i)[:, RESP].astype(np.float64)
+        th, pk = dvdt_spikes(v, store.rate_hz)
+        nxt = np.minimum(pk + 1, v.size - 1)
+        assert (v[nxt] <= v[pk]).all()      # every peak is a local maximum
+        assert (v[pk] > -20).all()
+
+
+def test_van_rossum(spiking):
+    v, rate = spiking
+    t = dvdt_spikes(v, rate)[1] / (rate * 1e-3)     # ms
+    assert van_rossum(t, t) == 0.0
+    assert van_rossum(t, t + 1.0) == pytest.approx(van_rossum(t + 1.0, t))
+    assert van_rossum(t, t[:0]) >= t.size * (1 - 1e-9)    # kernels of nearby spikes overlap, so >= 1 per spike
+    one = t[:1]
+    assert van_rossum(one, one[:0]) == pytest.approx(1.0)
+    assert van_rossum(one, one + 2.0, tau_ms=5.0) == pytest.approx(2 * (1 - np.exp(-2.0 / 5.0)))
+    assert van_rossum(one, one + 1e3) == pytest.approx(2.0)      # a miss plus a false spike
+
+
+def test_spike_rate_metrics(spiking):
+    """A spike head's rate: the recorded train itself scores 0, no rate scores like forecasting no spikes."""
+    v, rate = spiking
+    H = 8_192
+    target = np.stack([v[:H], v[-H:]]).astype(np.float32)
+    q = np.array([0.1, 0.5, 0.9], np.float32)
+    flat = np.full((2, 3, H), -65.0, np.float32)
+    train = np.zeros((2, H), np.float32)
+    for i in range(2):
+        train[i, dvdt_spikes(target[i], rate)[1]] = 1.0
+    m = window_metrics(target, flat, q, np.array(["CC", "CC"]), rate, rate=train)
+    np.testing.assert_allclose(m.rate_vr, 0, atol=1e-9)
+    np.testing.assert_allclose(m.rate_count, m.n_spikes_dvdt)
+    m = window_metrics(target, flat, q, np.array(["CC", "CC"]), rate, rate=np.zeros_like(train))
+    np.testing.assert_allclose(m.rate_vr, m.vr_none, rtol=1e-6)
+    np.testing.assert_allclose(m.rate_vr_early, m.vr_early_none, rtol=1e-6)

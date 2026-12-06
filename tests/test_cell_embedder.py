@@ -46,15 +46,15 @@ def test_fresh_embedder_changes_nothing_until_trained(batches):
     model, _ = small()
     model.eval()
     with torch.no_grad():
-        _, q0 = forward(model, to_device(plain, DEVICE))
+        _, q0, _ = forward(model, to_device(plain, DEVICE))
         attach_cell_embedder(model)
-        _, q1 = forward(model, to_device(emb, DEVICE))
+        _, q1, _ = forward(model, to_device(emb, DEVICE))
         torch.testing.assert_close(q0, q1)                               # zero-initialized last layer
         with pytest.raises(ValueError, match="embed_support"):
             forward(model, to_device(plain, DEVICE))
         torch.nn.init.normal_(model.cell_embedder.head[-1].weight, std=0.05)
-        _, q2 = forward(model, to_device(emb, DEVICE))
-        _, q3 = forward(model, to_device(other, DEVICE))
+        _, q2, _ = forward(model, to_device(emb, DEVICE))
+        _, q3, _ = forward(model, to_device(other, DEVICE))
     assert not torch.allclose(q1, q2) and not torch.allclose(q2, q3)     # the output now depends on the cell's sweeps
     assert model.encoder.row_bias is None                                # the hook is cleared after each call
 
@@ -70,7 +70,7 @@ def test_training_reaches_the_embedder_and_checkpoints_keep_it(batches, tmp_path
     opt = torch.optim.AdamW(groups, lr=1e-4)
     b = to_device(emb, DEVICE)
     for _ in range(3):
-        loss, _ = forward(model, b, "linear")
+        loss, _, _ = forward(model, b, "linear")
         loss.backward()
         opt.step()
         opt.zero_grad()

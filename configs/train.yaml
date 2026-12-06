@@ -1,5 +1,5 @@
 # Fine-tune Chronos-2 as a stim->response model (scripts/train.py). Output: $PATCHFM_RUNS_ROOT/<run_name>/
-run_name: c2_ft_v5
+run_name: c2_ft_v6
 shards: v1_25k_f16
 model: amazon/chronos-2        # autogluon/chronos-2-small (28M) for smoke runs and A/Bs
 norm: fixed                    # fixed: manifest train stats per clamp mode | anchored: fixed, response relative to its last context value | instance: Chronos-2's per-row scaling
@@ -7,6 +7,12 @@ response_range_mV: null        # e.g. [-140, 80]: map this Vm range onto [-1, 1]
 loss_space: linear             # linear: quantile loss in model input units (mV / std), proportional to CRPS | arcsinh: Chronos-2's own, which squashes spike peaks ~5x
 clamp_modes: [CC, I0]          # VC later
 spike_frac: 0.25               # share of each batch drawn among windows with a spike in the horizon (~9% have one naturally); 0.5 cost quiet windows ~10% CRPS
+spike_weight: 1.0              # > 0: a spike head forecasts a spike rate, trained with the van Rossum loss x this (patchfm.model.spike_head); at 1, its backbone gradient is ~0.5x the quantile loss's
+spike_tau_ms: 5.0              # the van Rossum kernel's time constant
+spike_emd_weight: 0.0          # > 0: earth mover's distance (spike-ms, counts kept) between soft spikes of the median and the recording's (patchfm.model.spike_emd)
+spike_emd_theta_mV: 0.0        # a soft spike: an excursion from below theta - rearm, counted from theta - rearm / 2 up (sigmoid centred on theta)
+spike_emd_width_mV: 5.0        # sigmoid width: wider reaches lower bumps, narrower is crisper
+spike_emd_rearm_mV: 20.0       # traces must fall this far below theta between spikes (000008 trains on a plateau above -20 mV count once)
 support_sweeps: 4              # windows from other sweeps of the same cell, for cell context (0 = off)
 support_mode: embed            # embed: through a small cell embedder (cheap) | rows: as extra Chronos-2 rows (~2x compute per support)
 support_candidates: 4          # each support window is the most stimulus-varied of this many draws

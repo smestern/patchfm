@@ -103,7 +103,7 @@ def test_history_drops_redone_steps_and_plots(tmp_path):
             h.add("val", step, loss=2 / step, cc_crps=1.0, cc_pers_crps=5.0, cc_gamma=0.1, cc_coverage_80=0.7,
                   cc_rmse_median=3.0, cc_rmse_subthreshold=2.0, cc_spike_count_err=4.0, cc_gamma_early=0.3,
                   cc_peak_err_early=40.0 - step / 20, raw_loss=2.2 / step, raw_cc_crps=1.1, cc_below_q10=0.15,
-                  cc_above_q90=0.05)
+                  cc_above_q90=0.05, **({"cc_vr": 0.9, "cc_vr_early": 0.5} if step >= 200 else {}))  # added mid-run
     resumed = History(tmp_path / "history.csv", resume_step=300)    # checkpoint was at step 300
     df = resumed.frame()
     assert df.step.max() == 300 and len(df[df.kind == "val"]) == 3
