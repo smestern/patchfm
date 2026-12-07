@@ -158,6 +158,21 @@ def emd(true_idx: np.ndarray, pred_idx: np.ndarray, n: int, dt_ms: float) -> flo
     return float(np.abs(cdf(true_idx) - cdf(pred_idx)).sum() * dt_ms)
 
 
+def emd_kept(true_idx: np.ndarray, pred: np.ndarray, n: int, dt_ms: float) -> float:
+    """Earth mover's distance with spike counts kept, in spike-ms: sum_t |N_pred(t) - N_true(t)| dt over the
+    cumulative counts, so spikes one train lacks are moved to the end of the n samples (a missed or extra spike at t
+    costs the time left after it). true_idx are spike sample indices; pred is either spike indices too, or a
+    per-sample rate [n] (expected spikes per sample, a spike head's forecast). spike_emd.transport is the same in
+    torch."""
+    def counts(x):
+        x = np.asarray(x)
+        if x.dtype.kind == "f" and x.size == n:
+            return np.cumsum(x, dtype=np.float64)
+        return np.cumsum(np.bincount(x.astype(np.int64), minlength=n)[:n], dtype=np.float64)
+
+    return float(np.abs(counts(pred) - counts(true_idx)).sum() * dt_ms)
+
+
 def coincidence_factor(true_idx: np.ndarray, pred_idx: np.ndarray, n_samples: int, rate_hz: float,
                        delta_ms: float = 2.0) -> float:
     """Kistler et al. (1997) coincidence factor: 1 for identical trains, ~0 at chance.
@@ -219,11 +234,12 @@ def window_metrics(target: np.ndarray, q_preds: np.ndarray, quantiles: np.ndarra
 
     emd is the earth mover's distance in ms between the same two trains, each scaled to unit mass (see emd),
     and emd_none the same against no spikes (uniform); emd_early and emd_early_none over the first early_ms.
-    sum(emd) / sum(emd_none) reads like the van Rossum ratio, but ignores spike counts.
+    sum(emd) / sum(emd_none) reads like the van Rossum ratio, but ignores spike counts. kemd, kemd_none, kemd_early
+    and kemd_early_none are the earth mover's distance with counts kept (emd_kept, spike-ms), which does count them.
 
     rate [n, H], a spike head's forecast (expected spikes per sample), adds rate_vr and rate_vr_early (its van
     Rossum distance to the recorded train, against the same *_none) and rate_count (expected spikes, against
-    n_spikes_dvdt).
+    n_spikes_dvdt), and rate_kemd and rate_kemd_early (its emd_kept, against the same kemd*_none).
     """
     quantiles = np.asarray(quantiles, np.float32)
     level = {q: int(np.argmin(np.abs(quantiles - q))) for q in (0.1, 0.5, 0.9)}
@@ -246,9 +262,10 @@ def window_metrics(target: np.ndarray, q_preds: np.ndarray, quantiles: np.ndarra
     cols = {c: np.full(n, np.nan) for c in ("rmse_subthreshold", "n_spikes_true", "n_spikes_pred", "gamma",
                                              "gamma_early", "peak_err_early", "vr", "vr_none", "vr_early",
                                              "vr_early_none", "n_spikes_dvdt", "emd", "emd_none", "emd_early",
-                                             "emd_early_none")}
+                                             "emd_early_none", "kemd", "kemd_none", "kemd_early", "kemd_early_none")}
     if rate is not None:
-        cols.update({c: np.full(n, np.nan) for c in ("rate_vr", "rate_vr_early", "rate_count")})
+        cols.update({c: np.full(n, np.nan) for c in ("rate_vr", "rate_vr_early", "rate_count", "rate_kemd",
+                                                      "rate_kemd_early")})
     ms = rate_hz * 1e-3
     for i in np.flatnonzero(np.isin(clamp_modes, ["CC", "I0"])):
         st, st_end = spike_excursions(target[i], rate_hz, spike_threshold_mV)
@@ -271,11 +288,15 @@ def window_metrics(target: np.ndarray, q_preds: np.ndarray, quantiles: np.ndarra
         for sfx, a, b, length in (("", pk, pk_pred, h), ("_early", pk[pk < early], pk_pred[pk_pred < early], early)):
             cols[f"emd{sfx}"][i] = emd(a, b, length, 1 / ms)
             cols[f"emd{sfx}_none"][i] = emd(a, a[:0], length, 1 / ms)
+            cols[f"kemd{sfx}"][i] = emd_kept(a, b, length, 1 / ms)
+            cols[f"kemd{sfx}_none"][i] = emd_kept(a, a[:0], length, 1 / ms)
         if rate is not None:
             tau = vr_tau_ms * ms
             cols["rate_vr"][i] = van_rossum_rate(rate[i], pk, tau)
             cols["rate_vr_early"][i] = van_rossum_rate(rate[i, :early], pk[pk < early], tau)
             cols["rate_count"][i] = rate[i].sum()
+            cols["rate_kemd"][i] = emd_kept(pk, rate[i].astype(np.float64), h, 1 / ms)
+            cols["rate_kemd_early"][i] = emd_kept(pk[pk < early], rate[i, :early].astype(np.float64), early, 1 / ms)
     for c, v in cols.items():
         out[c] = v
     return out

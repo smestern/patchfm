@@ -333,6 +333,7 @@ def plot_progress(hist: pd.DataFrame, out: Path, title: str, grad_clip: float | 
     line(a, va, "cc_vr", color="C2", marker="D", ms=3, label="van Rossum / no-spike forecast (lower is better)")
     line(a, va, "cc_rate_vr", color="C3", marker="D", ms=3, label="spike head: van Rossum / no-spike")
     line(a, va, "cc_emd", color="C4", marker="^", ms=3, label="earth mover's / no-spike (timing only)")
+    line(a, va, "cc_rate_kemd", color="C5", marker="v", ms=3, label="spike head: earth mover's (counts kept) / no-spike")
     a.set_ylim(-0.1, 1.2)
     a.set_title("val spike timing, whole horizon (median)")
     if "cc_spike_count_err" in va:
@@ -344,6 +345,8 @@ def plot_progress(hist: pd.DataFrame, out: Path, title: str, grad_clip: float | 
     line(a, va, "cc_vr_early", color="C2", marker="D", ms=3, label="van Rossum / no-spike forecast (lower is better)")
     line(a, va, "cc_rate_vr_early", color="C3", marker="D", ms=3, label="spike head: van Rossum / no-spike")
     line(a, va, "cc_emd_early", color="C4", marker="^", ms=3, label="earth mover's / no-spike (timing only)")
+    line(a, va, "cc_rate_kemd_early", color="C5", marker="v", ms=3,
+         label="spike head: earth mover's (counts kept) / no-spike")
     a.set_ylim(-0.1, 1.2)
     a.set_title("val spikes, first 20 ms (median)")
     if "cc_peak_err_early" in va and va.cc_peak_err_early.notna().any():

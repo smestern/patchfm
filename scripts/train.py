@@ -116,6 +116,7 @@ def main() -> int:
                 support_sweeps=cfg.get("support_sweeps", 0), support_mode=cfg.get("support_mode", "rows"),
                 support_candidates=cfg.get("support_candidates", 8), spike_frac=cfg.get("spike_frac", 0.0),
                 spike_weight=cfg.get("spike_weight", 0.0), spike_tau_ms=cfg.get("spike_tau_ms", 5.0),
+                spike_loss=cfg.get("spike_loss", "vr"),
                 spike_emd=SpikeEMD(weight=cfg.get("spike_emd_weight", 0.0), theta_mV=cfg.get("spike_emd_theta_mV", 0.0),
                                    width_mV=cfg.get("spike_emd_width_mV", 5.0),
                                    rearm_mV=cfg.get("spike_emd_rearm_mV", 20.0), dt_ms=1e3 / store.rate_hz).to_dict(),
@@ -124,9 +125,9 @@ def main() -> int:
     if meta["support_sweeps"] and meta["support_mode"] == "embed" and not hasattr(model, "cell_embedder"):
         attach_cell_embedder(model)   # a checkpoint that has one brings it along (load_model)
     if meta["spike_weight"] and not hasattr(model, "spike_head"):
-        attach_spike_head(model, store.rate_hz, tau_ms=meta["spike_tau_ms"])
+        attach_spike_head(model, store.rate_hz, tau_ms=meta["spike_tau_ms"], loss_kind=meta["spike_loss"])
     if hasattr(model, "spike_head"):
-        model.spike_head.loss_weight = meta["spike_weight"]
+        model.spike_head.loss_weight, model.spike_head.loss_kind = meta["spike_weight"], meta["spike_loss"]
     model.train()
     opt = torch.optim.AdamW(param_groups(model, cfg["weight_decay"], cfg["lr"], cfg.get("embedder_lr_mult", 1.0)),
                             lr=cfg["lr"], fused=True)
@@ -172,8 +173,10 @@ def main() -> int:
     if meta["spike_frac"]:
         log(f"{meta['spike_frac']:.0%} of each batch is drawn among windows with a spike in the horizon")
     if meta["spike_weight"]:
+        head_loss = (f"van Rossum loss (tau {model.spike_head.tau / (store.rate_hz * 1e-3):g} ms)"
+                     if meta["spike_loss"] == "vr" else "earth mover's loss (counts kept, mean over the horizon)")
         log(f"spike head ({sum(p.numel() for p in model.spike_head.parameters()) / 1e6:.2f}M parameters): "
-            f"van Rossum loss (tau {model.spike_head.tau / (store.rate_hz * 1e-3):g} ms) x {meta['spike_weight']:g}")
+            f"{head_loss} x {meta['spike_weight']:g}")
     if spike_emd.weight:
         log(f"spike EMD loss on the median (spike-ms) x {spike_emd.weight:g}: soft spikes at {spike_emd.theta_mV:g} mV "
             f"(width {spike_emd.width_mV:g} mV, rearm {spike_emd.rearm_mV:g} mV below)")

@@ -143,8 +143,9 @@ def headline(df: pd.DataFrame, loss: float) -> dict:
     spk = cc[cc.n_spikes_true > 0]
     if len(spk):
         out["cc_spike_count_err"] = float((spk.n_spikes_pred - spk.n_spikes_true).abs().mean())
-    # van Rossum and earth mover's distance relative to forecasting no spikes: 0 perfect, 1 no better
-    for c in ("vr", "vr_early", "emd", "emd_early"):
+    # van Rossum and earth mover's distance (unit mass; counts kept: kemd) relative to forecasting no spikes:
+    # 0 perfect, 1 no better
+    for c in ("vr", "vr_early", "emd", "emd_early", "kemd", "kemd_early"):
         for pre in ("", "rate_"):
             if f"{pre}{c}" in cc and f"{c}_none" in cc and cc[f"{c}_none"].sum() > 0:
                 out[f"cc_{pre}{c}"] = float(cc[f"{pre}{c}"].sum() / cc[f"{c}_none"].sum())

@@ -227,6 +227,11 @@ def test_spike_rate_metrics(spiking):
     m = window_metrics(target, flat, q, np.array(["CC", "CC"]), rate, rate=train)
     np.testing.assert_allclose(m.rate_vr, 0, atol=1e-9)
     np.testing.assert_allclose(m.rate_count, m.n_spikes_dvdt)
+    np.testing.assert_allclose(m.rate_kemd, 0, atol=1e-9)
     m = window_metrics(target, flat, q, np.array(["CC", "CC"]), rate, rate=np.zeros_like(train))
     np.testing.assert_allclose(m.rate_vr, m.vr_none, rtol=1e-6)
     np.testing.assert_allclose(m.rate_vr_early, m.vr_early_none, rtol=1e-6)
+    np.testing.assert_allclose(m.rate_kemd, m.kemd_none, rtol=1e-9)
+    np.testing.assert_allclose(m.rate_kemd_early, m.kemd_early_none, rtol=1e-9)
+    # the flat median has no spikes: its count-keeping distance is the no-spike one too
+    np.testing.assert_allclose(m.kemd, m.kemd_none, rtol=1e-9)

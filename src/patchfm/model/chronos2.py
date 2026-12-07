@@ -18,7 +18,7 @@ from chronos.chronos_bolt import InstanceNorm
 
 from patchfm.model.cell_embedder import load_cell_embedder, save_cell_embedder
 from patchfm.model.spike_emd import SpikeEMD
-from patchfm.model.spike_head import load_spike_head, save_spike_head, van_rossum_loss
+from patchfm.model.spike_head import load_spike_head, save_spike_head
 from patchfm.model.windows import NORMS, PATCH, PRENORMALIZED
 
 META_FILE = "patchfm.json"
@@ -129,15 +129,16 @@ def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh", spik
     arcsinh's slope is 0.2 at a +30 mV peak and 0.9 at -70 mV.
 
     A model with a spike head (patchfm.model.spike_head) also forecasts a spike rate, in expected spikes per
-    sample. Its van Rossum loss against batch["spike_train"] (windows.spike_trains), times the head's
-    loss_weight and averaged over the rows that have a train (CC/I0), is added to the loss.
+    sample. Its loss against batch["spike_train"] (windows.spike_trains; van Rossum, or the count-keeping earth
+    mover's distance: the head's loss_kind), times the head's loss_weight and averaged over the rows that have a
+    train (CC/I0), is added to the loss.
 
     spike_emd (patchfm.model.spike_emd), with a weight > 0, adds a spike-timing loss on the median forecast: the
     earth mover's distance (spike-ms) between its soft spikes and the recording's, over the CC/I0 windows.
     Soft spikes are defined in mV, so the batch needs "resp_loc_scale" (windows.response_loc_scale).
 
-    parts, if given, gets the loss's terms (detached): quantile, and vr / emd (the spike EMD) / count (its spike
-    count error, logged only) where they apply.
+    parts, if given, gets the loss's terms (detached): quantile, and spike_head / emd (the spike EMD on the median) /
+    count (its spike count error, logged only) where they apply.
     """
     if loss_space not in LOSS_SPACES:
         raise ValueError(f"loss_space must be one of {LOSS_SPACES}, got {loss_space!r}")
@@ -180,10 +181,10 @@ def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh", spik
             raise ValueError("a model with a spike head needs the batch's spike_train for its loss")
         has = torch.isfinite(spikes).all(-1)
         if has.any():
-            vr = van_rossum_loss(rate[has], spikes[has], head.tau).mean()
-            loss = loss + head.loss_weight * vr
+            head_loss = head.loss(rate[has], spikes[has]).mean()
+            loss = loss + head.loss_weight * head_loss
             if parts is not None:
-                parts["vr"] = vr.detach()
+                parts["spike_head"] = head_loss.detach()
     if spike_emd is not None and spike_emd.weight:
         if loc_scale is None:
             raise ValueError("the spike_emd loss needs the batch's resp_loc_scale")

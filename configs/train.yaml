@@ -9,6 +9,7 @@ clamp_modes: [CC, I0]          # VC later
 spike_frac: 0.25               # share of each batch drawn among windows with a spike in the horizon (~9% have one naturally); 0.5 cost quiet windows ~10% CRPS
 spike_weight: 1.0              # > 0: a spike head forecasts a spike rate, trained with the van Rossum loss x this (patchfm.model.spike_head); at 1, its backbone gradient is ~0.5x the quantile loss's
 spike_tau_ms: 5.0              # the van Rossum kernel's time constant
+spike_loss: emd                 # the spike head's loss: vr (van Rossum: a smoothed expected rate) | emd (earth mover's, counts kept: sharp spikes at the median times)
 spike_emd_weight: 0.0          # > 0: earth mover's distance (spike-ms, counts kept) between soft spikes of the median and the recording's (patchfm.model.spike_emd)
 spike_emd_theta_mV: 0.0        # a soft spike: an excursion from below theta - rearm, counted from theta - rearm / 2 up (sigmoid centred on theta)
 spike_emd_width_mV: 5.0        # sigmoid width: wider reaches lower bumps, narrower is crisper
