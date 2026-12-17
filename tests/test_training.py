@@ -173,3 +173,15 @@ def test_ema_warmup_forgets_the_start(trained):
     ema.update(model)                                   # decay min(0.999, 1/10)
     torch.testing.assert_close(ema.shadow[0], p0 + 0.9)
     assert ema.updates == 1
+
+
+def test_param_groups_give_heads_their_own_lr():
+    """Backbone groups at the optimizer's lr, cell embedder / spike head at lr x embedder_lr_mult, a sample head at
+    sample_lr (or the embedder's lr without it); no weight decay on biases and norms."""
+    from torch import nn
+    m = nn.Module()
+    m.encoder, m.cell_embedder, m.sample_head = nn.Linear(4, 4), nn.Linear(4, 4), nn.Linear(4, 4)
+    lrs = [(len(g["params"]), g.get("lr"), g["weight_decay"]) for g in param_groups(m, 0.01, 1e-5, 50, 5e-4)]
+    assert lrs == [(1, None, 0.01), (1, None, 0.0), (1, 1e-5 * 50, 0.01), (1, 1e-5 * 50, 0.0),
+                   (1, 5e-4, 0.01), (1, 5e-4, 0.0)]
+    assert [g.get("lr") for g in param_groups(m, 0.01, 1e-5, 50)][-2:] == [1e-5 * 50] * 2

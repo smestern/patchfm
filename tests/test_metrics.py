@@ -56,6 +56,9 @@ def test_coincidence_factor(spiking):
     assert coincidence_factor(idx, idx + int(5e-3 * rate), n, rate) < 1.0
     assert coincidence_factor(idx, idx[:0], n, rate) == 0.0
     assert np.isnan(coincidence_factor(idx[:0], idx[:0], n, rate))
+    # 5 predicted spikes in 20 ms is 250 Hz, where the chance correction divides by zero: NaN, not an error
+    n20 = int(20e-3 * rate)
+    assert np.isnan(coincidence_factor(np.array([10]), np.linspace(0, n20 - 1, 5).astype(int), n20, rate))
 
 
 def test_depolarization_block_is_not_a_spike(pilot_shards):

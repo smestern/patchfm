@@ -35,7 +35,8 @@ import torch
 import torch.nn.functional as F
 
 
-def soft_spikes(v: torch.Tensor, v0: torch.Tensor, theta: float, width: float, rearm: float) -> torch.Tensor:
+def soft_spikes(v: torch.Tensor, v0: torch.Tensor, theta: float, width: float, rearm: float,
+                hard: bool = False) -> torch.Tensor:
     """Voltage [n, H] and its last context value [n] (mV) -> soft spike train [n, H].
 
     s = sigmoid((v - theta) / width), rescaled to start from 0 at the floor theta - rearm / 2. The trace is cut into
@@ -48,6 +49,12 @@ def soft_spikes(v: torch.Tensor, v0: torch.Tensor, theta: float, width: float, r
     The floor matters: without it, an excursion added s(peak) - s(where it started), and in training (chronos-2-small,
     500 steps) the median learnt to sit just below theta - rearm, where its ripple restarted excursions and added
     mass at every crossing, and to deepen troughs, which raised every later spike's count.
+
+    hard: whole spikes forward, soft gradient backward (straight-through). An excursion counts 1 at the sample where
+    its s first reaches 0.5, and 0 if it never does; the gradient is the soft one's. With soft counts, a median
+    trained on the transport learnt to hedge where timing is uncertain (c2_ft_v8*: later spikes in a tonic train
+    shrank into half-height bumps, each worth a fraction of a spike, and van Rossum went past forecasting none);
+    counted whole, a bump earns nothing until it is a spike, and a spike nothing more for being taller.
     """
     x = torch.cat([v0[:, None], v], dim=-1).double()      # double: the running max below is offset per excursion
     floor = torch.sigmoid(torch.tensor(-rearm / 2 / width, dtype=x.dtype))
@@ -57,7 +64,12 @@ def soft_spikes(v: torch.Tensor, v0: torch.Tensor, theta: float, width: float, r
         starts = below & ~F.pad(below[:, :-1], (1, 0))
         seg = 2.0 * torch.cumsum(starts, dim=-1)            # s < 1, so each excursion's max starts afresh
     m = torch.cummax(s + seg, dim=-1).values - seg
-    return F.relu(torch.diff(m, dim=-1)).to(v.dtype)
+    soft = F.relu(torch.diff(m, dim=-1))
+    if hard:
+        with torch.no_grad():
+            whole = ((m[:, :-1] < 0.5) & (m[:, 1:] >= 0.5)).to(soft.dtype)
+        soft = soft + (whole - soft).detach()
+    return soft.to(v.dtype)
 
 
 def transport(pred: torch.Tensor, train: torch.Tensor, dt: float) -> torch.Tensor:
@@ -73,15 +85,16 @@ def transport(pred: torch.Tensor, train: torch.Tensor, dt: float) -> torch.Tenso
 class SpikeEMD:
     """The spike-timing loss on the median voltage forecast, added to the quantile loss by chronos2.forward: weight x
     mean over current-clamp windows of transport() (spike-ms) between the soft spikes (soft_spikes(theta_mV,
-    width_mV, rearm_mV)) of the median and of the recording. dt_ms is the sample period."""
+    width_mV, rearm_mV, hard)) of the median and of the recording. dt_ms is the sample period."""
     weight: float = 0.0
     theta_mV: float = 0.0
     width_mV: float = 5.0
     rearm_mV: float = 20.0
     dt_ms: float = 0.04
+    hard: bool = False
 
     def spikes(self, v: torch.Tensor, v0: torch.Tensor) -> torch.Tensor:
-        return soft_spikes(v, v0, self.theta_mV, self.width_mV, self.rearm_mV)
+        return soft_spikes(v, v0, self.theta_mV, self.width_mV, self.rearm_mV, self.hard)
 
     def terms(self, pred: torch.Tensor, true: torch.Tensor, v0: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(distance in spike-ms [n], |spike count error| [n], the latter for the log) between the median forecast

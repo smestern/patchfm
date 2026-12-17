@@ -177,7 +177,9 @@ def coincidence_factor(true_idx: np.ndarray, pred_idx: np.ndarray, n_samples: in
                        delta_ms: float = 2.0) -> float:
     """Kistler et al. (1997) coincidence factor: 1 for identical trains, ~0 at chance.
 
-    Spikes are matched one-to-one within +/- delta. Returns NaN when neither train has spikes.
+    Spikes are matched one-to-one within +/- delta. Returns NaN when neither train has spikes, and when the
+    predicted rate reaches 1 / (2 delta) (250 Hz at 2 ms), where the chance correction is undefined: a noisy
+    forecast trace (a sample-head sample) can have that many dV/dt spikes in the 20 ms early window.
     """
     n_d, n_m = len(true_idx), len(pred_idx)
     if n_d + n_m == 0:
@@ -193,6 +195,8 @@ def coincidence_factor(true_idx: np.ndarray, pred_idx: np.ndarray, n_samples: in
     nu = n_m / (n_samples / rate_hz)
     expected = 2 * nu * delta_ms * 1e-3 * n_d
     norm = 1 - 2 * nu * delta_ms * 1e-3
+    if norm <= 0:
+        return float("nan")
     return float((coinc - expected) / (0.5 * (n_d + n_m)) / norm)
 
 
