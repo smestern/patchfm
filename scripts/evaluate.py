@@ -49,11 +49,17 @@ def main() -> int:
     p.add_argument("--batch", type=int, default=16)
     p.add_argument("--spike-threshold", type=float, default=-20.0, help="mV")
     p.add_argument("--no-calibration", action="store_true", help="ignore the checkpoint's calibration.json")
+    p.add_argument("--flow-lowpass-khz", type=float, help="low-pass a flow head's samples at this many kHz; 0: none "
+                   "(default: the checkpoint's)")
     p.add_argument("--out", help="output dir (default: $PATCHFM_RUNS_ROOT/eval/<model>_<norm>_C<C>_H<H>_<split>)")
     args = p.parse_args()
 
     shards = Path(args.shards) if Path(args.shards).is_dir() else paths.shards_root() / args.shards
     model, meta = load_model(args.model, args.norm)
+    if args.flow_lowpass_khz is not None:
+        if getattr(getattr(model, "sample_head", None), "kind", None) != "flow":
+            p.error("--flow-lowpass-khz needs a checkpoint with a flow head")
+        model.sample_head.lowpass_khz = args.flow_lowpass_khz or None
     # A fine-tuned checkpoint carries the norm stats it was trained with; a later rebuild may differ.
     store = ShardStore(shards, meta.get("norm_stats") if meta["norm"] in PRENORMALIZED else None)
     cal = None if args.no_calibration or not Path(args.model).is_dir() else load_calibration(Path(args.model),

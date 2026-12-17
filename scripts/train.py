@@ -148,6 +148,7 @@ def main() -> int:
         if sh.kind == "flow":
             sh.steps, sh.draws = cfg.get("flow_steps", sh.steps), cfg.get("flow_draws", sh.draws)
             sh.solver, sh.clip = cfg.get("flow_solver", sh.solver), cfg.get("flow_clip", sh.clip)
+            sh.lowpass_khz = cfg.get("flow_lowpass_khz", sh.lowpass_khz)
         else:
             sh.spike_weight = cfg.get("sample_spike_weight", 0.0)
             sh.diff_lags = tuple(int(k) for k in cfg.get("sample_diff_lags", ()) or ())
@@ -218,7 +219,8 @@ def main() -> int:
         log(f"sample head ({sum(p.numel() for p in sh.parameters()) / 1e6:.2f}M parameters): {sh.n_samples} samples, "
             + (f"flow matching x {sh.weight:g} ({'asinh' if sh.transform == 'arcsinh' else ''}(residual / {sh.scale:g}), "
                f"{sh.draws} noise draws per window, {sh.solver} sampler"
-               + (f", residual clipped to +/-{sh.clip:g}" if sh.clip else "") + ", "
+               + (f", residual clipped to +/-{sh.clip:g}" if sh.clip else "")
+               + (f", low-passed at {sh.lowpass_khz:g} kHz" if sh.lowpass_khz else "") + ", "
                f"{sh.steps} steps to sample)" if sh.kind == "flow" else f"energy score x {sh.weight:g}")
             + (f", on differences at lags {list(sh.diff_lags)} x {sh.diff_weight:g}"
                if getattr(sh, "diff_weight", 0) else "")

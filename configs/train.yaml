@@ -24,6 +24,7 @@ flow_draws: 4                  # flow: noise draws per window per step in traini
 flow_steps: 32                 # flow: integration steps per sample
 flow_solver: euler             # flow: euler or heun (2nd order, ~2x the head passes; on c2_flow_v1 step 5000 heun: CRPS 1.500 vs 1.514, spike coincidence 0.07 vs 0.13)
 flow_clip: 6.5                 # flow: bound on the sampled residual (model units; 6.5 ~ 120 mV for CC, the largest in the data); null: none. c2_flow_v1 (step 5000) sampled spikes to +400 mV without it: early peak error -127 -> -22 mV, CRPS and spike timing unchanged
+flow_lowpass_khz: null         # flow: zero-phase low-pass on the samples (kHz), against jagged spikes; null: none. On c2_flow_v3 step 20000, 3.0: well-formed spikes 1% -> 67% (recorded 91%), peaks 3.5 mV lower
 sample_weight: 1.0             # x the energy score of the voltage samples (model units)
 sample_diff_lags: [1, 8, 64]   # the energy score of the samples' differences at these lags too: without it they turned into white noise (c2_smp_v1)
 sample_diff_weight: 1.0        # x the sum over those lags

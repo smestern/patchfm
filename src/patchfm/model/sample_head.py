@@ -46,6 +46,11 @@ and c2_flow_v1's samples had spikes to +400 mV (recorded: ~+35). `clip` bounds t
 sampling: at every step the predicted end point x + (1 - t) v is clipped to encode(+/- clip) and the velocity
 recomputed from it (the x0 clipping of diffusion samplers). `solver` "heun" takes second-order steps.
 
+The same tails make spikes jagged: a latent jitter of fixed size grows with the distance from the median (c2_flow_v3:
+0.05 mV near it, 3 mV at a spike's peak), and only 1% of its sampled spikes pass a shape check that 91% of recorded
+ones do. `lowpass_khz` smooths the finished samples (zero phase, so spike times stay put); at 3 kHz 67% pass. Smoothing
+the latent trace before decoding instead gave no better trade of peak height for smoothness.
+
 local_noise is off by default: with independent noise per patch (c2_smp_smoke, 300 steps) the samples grew jagged
 5-10 mV blips on quiet traces, patches varying on their own, which the dV/dt detector counts as spikes. With one
 noise vector per sample, any variation has to come out of the transformer as one trajectory.
@@ -56,8 +61,10 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+import numpy as np
 import torch
 from chronos.chronos2.layers import ResidualBlock
+from scipy.signal import bessel, sosfiltfilt
 from torch import nn
 
 from patchfm.model.spike_emd import soft_spikes
@@ -139,13 +146,32 @@ def _position_embedding(p: int, dim: int, device) -> torch.Tensor:
     return torch.cat([a.sin(), a.cos()], dim=-1)
 
 
+def lowpass(x: torch.Tensor, samples_per_ms: float, cutoff_khz: float) -> torch.Tensor:
+    """x [..., H] through a 4-pole Bessel low-pass run forwards and backwards (zero phase), as scipy's sosfiltfilt: -3 dB
+    at cutoff_khz per pass. Applied as its (symmetric) impulse response, with odd reflection at the ends, so the first
+    and last values stay as they are."""
+    if not 0 < 2 * cutoff_khz < samples_per_ms:
+        raise ValueError(f"cutoff_khz must lie between 0 and {samples_per_ms / 2:g} kHz, got {cutoff_khz:g}")
+    half = min(math.ceil(4 * samples_per_ms / cutoff_khz), x.shape[-1] - 1)
+    if half < 1:
+        return x
+    pulse = np.zeros(8 * half + 1)
+    pulse[4 * half] = 1.0
+    k = sosfiltfilt(bessel(4, cutoff_khz, fs=samples_per_ms, output="sos", norm="mag"), pulse)[3 * half:5 * half + 1]
+    k = torch.as_tensor(k / k.sum(), dtype=x.dtype, device=x.device)
+    left = 2 * x[..., :1] - x[..., 1:half + 1].flip(-1)
+    right = 2 * x[..., -1:] - x[..., -half - 1:-1].flip(-1)
+    padded = torch.cat([left, x, right], dim=-1)
+    return nn.functional.conv1d(padded.reshape(-1, 1, padded.shape[-1]), k[None, None]).reshape(x.shape)
+
+
 class FlowHead(nn.Module):
     kind = "flow"
 
     def __init__(self, d_model: int, patch: int, act: str, samples_per_ms: float, n_samples: int = 8,
                  width: int = 256, layers: int = 3, heads: int = 4, weight: float = 1.0, steps: int = 32,
                  draws: int = 4, scale: float = 0.02, transform: str = "arcsinh", detach_tokens: bool = False,
-                 solver: str = "euler", clip: float | None = None):
+                 solver: str = "euler", clip: float | None = None, lowpass_khz: float | None = None):
         super().__init__()
         self.config = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         self.inp_tokens = nn.Linear(d_model, width)
@@ -167,12 +193,13 @@ class FlowHead(nn.Module):
         self.scale, self.detach_tokens = scale, detach_tokens
         if solver not in ("euler", "heun"):
             raise ValueError(f"solver must be euler or heun, got {solver!r}")
-        self.solver, self.clip = solver, clip
+        self.solver, self.clip, self.lowpass_khz = solver, clip, lowpass_khz
         self.tokens = None                               # the quantile head's input, set by the hook
 
     def saved_config(self) -> dict:
         return {**self.config, "weight": self.weight, "n_samples": self.n_samples, "steps": self.steps,
-                "draws": self.draws, "detach_tokens": self.detach_tokens, "solver": self.solver, "clip": self.clip}
+                "draws": self.draws, "detach_tokens": self.detach_tokens, "solver": self.solver, "clip": self.clip,
+                "lowpass_khz": self.lowpass_khz}
 
     def encode(self, residual: torch.Tensor) -> torch.Tensor:
         x = residual / self.scale
@@ -224,7 +251,8 @@ class FlowHead(nn.Module):
     def forward(self, tokens: torch.Tensor, median: torch.Tensor, m: int | None = None,
                 generator: torch.Generator | None = None) -> torch.Tensor:
         """m samples [n, m, H] (model units), by integrating the velocity from noise in `steps` Euler (or Heun) steps,
-        the predicted end point clipped to +/- clip (residual, model units) if clip is set."""
+        the predicted end point clipped to +/- clip (residual, model units) if clip is set, and the samples low-passed
+        at lowpass_khz if that is."""
         m = m or self.n_samples
         with torch.autocast(tokens.device.type, enabled=False):
             p = tokens.shape[1]
@@ -248,7 +276,8 @@ class FlowHead(nn.Module):
                 x = x + dt * v
             if bound is not None:
                 x = x.clamp(-bound, bound)
-            return median.float()[:, None] + self.decode(x[..., :median.shape[-1]])
+            samples = median.float()[:, None] + self.decode(x[..., :median.shape[-1]])
+            return lowpass(samples, self.samples_per_ms, self.lowpass_khz) if self.lowpass_khz else samples
 
 
 HEADS = {"energy": SampleHead, "flow": FlowHead}

@@ -219,3 +219,35 @@ def test_flow_clip_bounds_samples_and_heun_runs():
     head.solver, head.clip = "heun", 1.5
     s = head(tokens, median, m=5)
     assert torch.isfinite(s).all() and (s - median[:, None]).abs().max() <= 1.5 + 1e-4
+
+
+def test_lowpass_matches_scipy_and_keeps_peak_times():
+    """The samples' low-pass is scipy's zero-phase Bessel filter; the ends and the times of peaks stay put."""
+    from scipy.signal import bessel, sosfiltfilt
+
+    from patchfm.model.sample_head import lowpass
+    rng = np.random.default_rng(0)
+    x = np.cumsum(rng.normal(size=(2, 3, 1024)), -1)
+    y = lowpass(torch.as_tensor(x), 25.0, 3.0).numpy()
+    ref = sosfiltfilt(bessel(4, 3.0, fs=25.0, output="sos", norm="mag"), x, axis=-1)
+    np.testing.assert_allclose(y[..., 50:-50], ref[..., 50:-50], atol=1e-4)
+    np.testing.assert_allclose(y[..., [0, -1]], x[..., [0, -1]], atol=1e-9)
+    t = np.arange(1024)
+    spike = 80 * np.exp(-0.5 * ((t - 400) / 10) ** 2)
+    assert lowpass(torch.as_tensor(spike), 25.0, 3.0).argmax() == 400
+    assert lowpass(torch.ones(1, 8), 25.0, 3.0).sub(1).abs().max() < 1e-6        # shorter than the filter
+    with pytest.raises(ValueError):
+        lowpass(torch.ones(1, 64), 25.0, 12.5)
+
+
+def test_flow_lowpass_smooths_samples_and_is_saved():
+    from patchfm.model.sample_head import FlowHead, lowpass
+    torch.manual_seed(0)
+    head = FlowHead(8, PATCH, "relu", samples_per_ms=25.0, width=32, layers=1, heads=2, steps=4)
+    tokens, median = torch.randn(2, 8, 8), torch.randn(2, 8 * PATCH - 3)
+    raw = head(tokens, median, m=3, generator=torch.Generator().manual_seed(1))
+    head.lowpass_khz = 3.0
+    s = head(tokens, median, m=3, generator=torch.Generator().manual_seed(1))
+    torch.testing.assert_close(s, lowpass(raw, 25.0, 3.0))
+    assert s.shape == raw.shape and s.diff().abs().mean() < raw.diff().abs().mean() / 2
+    assert FlowHead(**head.saved_config()).lowpass_khz == 3.0
