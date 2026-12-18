@@ -293,3 +293,34 @@ def test_freeze_backbone_trains_only_the_sample_head():
     assert net.body[0].weight.grad is None and net.sample_head.weight.grad is not None
     with pytest.raises(ValueError):
         freeze_backbone(net.body)
+
+
+def test_flow_start_grid_and_training_times():
+    """The sampler's times follow grid_power; before t_min the head is only asked at t_min, from a state with the noise
+    level there; grid_share moves training draws to the start; all three are saved."""
+    from patchfm.model.sample_head import FlowHead
+    torch.manual_seed(0)
+    head = FlowHead(8, PATCH, "relu", samples_per_ms=25.0, width=32, layers=1, heads=2, steps=8, solver="heun",
+                    scale=1.0, transform="linear")
+    tokens, median = torch.randn(2, 16, 8), torch.zeros(2, 16 * PATCH)
+    seen = []
+
+    def exact(cond, x, t):                              # x1 is the constant 2: the end point 2 whatever the state
+        seen.append((float(t[0, 0]), float(x.std())))
+        return (2.0 - x) / (1 - t[..., None])
+
+    head.velocity = exact
+    for power, t_min in ((1.0, 0.0), (2.0, 0.0), (2.0, 0.1)):
+        seen.clear()
+        head.grid_power, head.t_min = power, t_min
+        torch.testing.assert_close(head(tokens, median, m=4), torch.full((2, 4, 16 * PATCH), 2.0))
+        want = sorted({max(t_min, (i / 8) ** power) for i in range(8)})
+        assert sorted({round(t, 5) for t, _ in seen}) == [round(t, 5) for t in want]
+        assert seen[0][1] == pytest.approx(1 - t_min, abs=0.05)         # all noise at the start, scaled to t_min
+    t = head._times(1000, 20, "cpu")
+    assert (t < 0.05).float().mean() < 0.005
+    head.grid_share = 0.5
+    t = head._times(1000, 20, "cpu")
+    assert (t < 0.05).float().mean() == pytest.approx(0.5 * 0.05 ** 0.5, abs=0.015)
+    again = FlowHead(**head.saved_config())
+    assert (again.t_min, again.grid_power, again.grid_share) == (0.1, 2.0, 0.5)

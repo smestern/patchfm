@@ -150,6 +150,8 @@ def main() -> int:
             sh.steps, sh.draws = cfg.get("flow_steps", sh.steps), cfg.get("flow_draws", sh.draws)
             sh.solver, sh.clip = cfg.get("flow_solver", sh.solver), cfg.get("flow_clip", sh.clip)
             sh.lowpass_khz = cfg.get("flow_lowpass_khz", sh.lowpass_khz)
+            sh.t_min, sh.grid_power = cfg.get("flow_t_min", sh.t_min), cfg.get("flow_grid_power", sh.grid_power)
+            sh.grid_share = cfg.get("flow_grid_share", sh.grid_share)
             label = sh.transform_label()
             sh.set_transform(cfg.get("flow_transform", sh.transform), cfg.get("flow_scale", sh.scale),
                              cfg.get("flow_linear_scale", sh.linear_scale))
@@ -228,7 +230,10 @@ def main() -> int:
         sh = model.sample_head
         log(f"sample head ({sum(p.numel() for p in sh.parameters()) / 1e6:.2f}M parameters): {sh.n_samples} samples, "
             + (f"flow matching x {sh.weight:g} ({sh.transform_label()}, "
-               f"{sh.draws} noise draws per window, {sh.solver} sampler"
+               f"{sh.draws} noise draws per window"
+               + (f", {sh.grid_share:.0%} of them at the sampler's times" if sh.grid_share else "") + f", {sh.solver} sampler"
+               + (f" on the time grid (i / steps)^{sh.grid_power:g}" if sh.grid_power != 1 else "")
+               + (f", started from t = {sh.t_min:g}" if sh.t_min else "")
                + (f", residual clipped to +/-{sh.clip:g}" if sh.clip else "")
                + (f", low-passed at {sh.lowpass_khz:g} kHz" if sh.lowpass_khz else "") + ", "
                f"{sh.steps} steps to sample)" if sh.kind == "flow" else f"energy score x {sh.weight:g}")

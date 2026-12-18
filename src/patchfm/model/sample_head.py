@@ -57,6 +57,14 @@ fraction of the distance. With linear_scale 1 (18.5 mV) a latent error of 0.1 at
 where arcsinh makes it 5.4 (c2_flow_v3's spikes varied in height by 8-10 mV within a trace, recorded ones by 0.4).
 It has no closed-form inverse; decode solves for it.
 
+The slow shape of a trace, and whether it spikes, is decided at the very start of sampling: averaged over a long
+horizon the noise is small, so the slow part of x1 shows through x_t already at t ~ 0.01. Logit-normal times hardly
+ever fall there (0.2% before 0.05, 0.005% before 0.02). c2_flow_v4 kept improving at every t >= 0.1 from step 10,000 to
+30,000, but at t = 0 its loss on quiet windows went from 1.15 to 1.44 and the end point it predicted, which can't depend
+on the noise yet, varied with it by 0.58 instead of 0.34; quiet windows with a false spike went from 7% to 12%. The
+mean loss fell all the while. `grid_share` trains a share of the draws at times spread like the sampler's, u^grid_power.
+`t_min` is the remedy for a head trained without: until then, sampling uses the end point predicted at t_min.
+
 local_noise is off by default: with independent noise per patch (c2_smp_smoke, 300 steps) the samples grew jagged
 5-10 mV blips on quiet traces, patches varying on their own, which the dV/dt detector counts as spikes. With one
 noise vector per sample, any variation has to come out of the transformer as one trajectory.
@@ -181,7 +189,7 @@ class FlowHead(nn.Module):
                  width: int = 256, layers: int = 3, heads: int = 4, weight: float = 1.0, steps: int = 32,
                  draws: int = 4, scale: float = 0.02, transform: str = "arcsinh", detach_tokens: bool = False,
                  solver: str = "euler", clip: float | None = None, lowpass_khz: float | None = None,
-                 linear_scale: float = 1.0):
+                 linear_scale: float = 1.0, t_min: float = 0.0, grid_power: float = 1.0, grid_share: float = 0.0):
         super().__init__()
         self.config = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         self.inp_tokens = nn.Linear(d_model, width)
@@ -202,6 +210,7 @@ class FlowHead(nn.Module):
         if solver not in ("euler", "heun"):
             raise ValueError(f"solver must be euler or heun, got {solver!r}")
         self.solver, self.clip, self.lowpass_khz = solver, clip, lowpass_khz
+        self.t_min, self.grid_power, self.grid_share = t_min, grid_power, grid_share
         self.tokens = None                               # the quantile head's input, set by the hook
 
     def set_transform(self, transform: str, scale: float, linear_scale: float = 1.0) -> None:
@@ -218,7 +227,8 @@ class FlowHead(nn.Module):
         return {**self.config, "transform": self.transform, "scale": self.scale, "linear_scale": self.linear_scale,
                 "weight": self.weight, "n_samples": self.n_samples, "steps": self.steps,
                 "draws": self.draws, "detach_tokens": self.detach_tokens, "solver": self.solver, "clip": self.clip,
-                "lowpass_khz": self.lowpass_khz}
+                "lowpass_khz": self.lowpass_khz, "t_min": self.t_min, "grid_power": self.grid_power,
+                "grid_share": self.grid_share}
 
     def encode(self, residual: torch.Tensor) -> torch.Tensor:
         x = residual / self.scale
@@ -261,6 +271,14 @@ class FlowHead(nn.Module):
         h = self.norm(self.mix(h.reshape(n * k, p, -1)))
         return self.out(h).reshape(n, k, p * self.patch)
 
+    def _times(self, n: int, k: int, device) -> torch.Tensor:
+        """Training times [n, k]: logit-normal, but for a share grid_share of them, which fall as the sampler's do."""
+        t = torch.sigmoid(torch.randn(n, k, device=device))
+        if self.grid_share:
+            on_grid = torch.rand(n, k, device=device) < self.grid_share
+            t = torch.where(on_grid, torch.rand(n, k, device=device) ** self.grid_power, t)
+        return t
+
     def loss(self, tokens: torch.Tensor, median: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Flow-matching loss (mean squared velocity error per target step) of tokens [n, P, d_model], the median [n, H]
         and the target [n, H] (model units; NaN steps left out), over `draws` noise draws per row."""
@@ -272,7 +290,7 @@ class FlowHead(nn.Module):
             x1 = self._patches(torch.nan_to_num(self.encode(target.float() - median)), p).flatten(-2)[:, None]
             n, k = x1.shape[0], self.draws
             z = torch.randn(n, k, x1.shape[-1], device=x1.device)
-            t = torch.sigmoid(torch.randn(n, k, device=x1.device))                          # logit-normal
+            t = self._times(n, k, x1.device)
             xt = (1 - t[..., None]) * z + t[..., None] * x1
             err = (self.velocity(cond, xt, t) - (x1 - z)) ** 2 * ok
             return err.sum() / (ok.sum() * k).clamp(min=1)
@@ -281,8 +299,8 @@ class FlowHead(nn.Module):
     def forward(self, tokens: torch.Tensor, median: torch.Tensor, m: int | None = None,
                 generator: torch.Generator | None = None) -> torch.Tensor:
         """m samples [n, m, H] (model units), by integrating the velocity from noise in `steps` Euler (or Heun) steps,
-        the predicted end point clipped to +/- clip (residual, model units) if clip is set, and the samples low-passed
-        at lowpass_khz if that is."""
+        at the times (i / steps) ** grid_power. The predicted end point is clipped to +/- clip (residual, model units)
+        if clip is set, and the samples are low-passed at lowpass_khz if that is."""
         m = m or self.n_samples
         with torch.autocast(tokens.device.type, enabled=False):
             p = tokens.shape[1]
@@ -291,18 +309,21 @@ class FlowHead(nn.Module):
             bound = None if self.clip is None else float(self.encode(torch.tensor(float(self.clip))))
 
             def v_at(x, t):
-                v = self.velocity(cond, x, torch.full(x.shape[:2], t, device=x.device))
-                if bound is not None:
-                    end = (x + (1 - t) * v).clamp(-bound, bound)
-                    v = (end - x) / (1 - t)
-                return v
+                # before t_min: the end point predicted at t_min, from the state rescaled to the noise level there
+                s = max(t, self.t_min)
+                xs = x if s == t else x * ((1 - s) / (1 - t))
+                v = self.velocity(cond, xs, torch.full(x.shape[:2], s, device=x.device))
+                if s == t and bound is None:
+                    return v
+                end = xs + (1 - s) * v
+                return ((end if bound is None else end.clamp(-bound, bound)) - x) / (1 - t)
 
-            dt = 1.0 / self.steps
-            for i in range(self.steps):
-                t = i * dt
+            times = [(i / self.steps) ** self.grid_power for i in range(self.steps + 1)]
+            for i, (t, t_next) in enumerate(zip(times, times[1:])):
+                dt = t_next - t
                 v = v_at(x, t)
                 if self.solver == "heun" and i < self.steps - 1:
-                    v = (v + v_at(x + dt * v, t + dt)) / 2
+                    v = (v + v_at(x + dt * v, t_next)) / 2
                 x = x + dt * v
             if bound is not None:
                 x = x.clamp(-bound, bound)
