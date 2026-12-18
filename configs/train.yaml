@@ -18,7 +18,8 @@ spike_emd_hard: false          # true: spikes counted whole (an excursion is 1 o
 sample_head: false             # true: a sample head draws trajectories around the median, trained with the energy score (patchfm.model.sample_head)
 sample_kind: energy            # energy: noise in, energy score (sample_head.SampleHead); flow: flow matching (FlowHead)
 sample_n: 8                    # samples per window, in training (energy) and evaluation
-flow_transform: arcsinh        # flow: the residual from the median is learnt as asinh(residual / flow_scale) (or linear: residual / flow_scale)
+flow_transform: arcsinh        # flow: the residual r from the median is learnt as asinh(r / flow_scale); linear: r / flow_scale; arcsinh_linear: asinh(r / flow_scale) + r / flow_linear_scale, which keeps errors at spike peaks to a few mV
+flow_linear_scale: 1.0         # flow, arcsinh_linear: model units (18.5 mV for CC)
 flow_scale: 0.02               # flow: model units (0.37 mV for CC); c2_ft_v7's residual: |median| 0.015, sd 0.039 without spikes, 0.37 with
 flow_draws: 4                  # flow: noise draws per window per step in training
 flow_steps: 32                 # flow: integration steps per sample
@@ -29,6 +30,7 @@ sample_weight: 1.0             # x the energy score of the voltage samples (mode
 sample_diff_lags: [1, 8, 64]   # the energy score of the samples' differences at these lags too: without it they turned into white noise (c2_smp_v1)
 sample_diff_weight: 1.0        # x the sum over those lags
 sample_spike_weight: 0.0       # > 0: x the energy score of their soft spike trains after van Rossum's filter (spike_emd_theta/width/rearm, spike_tau_ms)
+freeze_backbone: false         # true: only the sample head trains, on a frozen backbone without dropout (faster than lr 0, which still computes its gradients)
 sample_detach: false           # true: the energy score trains the head only, not the backbone
 sample_local_noise: false      # true: noise per patch as well as per sample (made jagged blips in c2_smp_smoke)
 sample_width: 256              # the head's transformer width, layers and noise size (fixed once the head exists)

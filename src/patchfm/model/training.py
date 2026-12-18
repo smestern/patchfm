@@ -78,6 +78,17 @@ def param_groups(model, weight_decay: float, lr: float | None = None, embedder_l
     return out
 
 
+def freeze_backbone(model) -> None:
+    """Train the sample head alone: nothing else gets gradients, and the model goes into eval mode, so the head learns
+    from the tokens and medians it will see when sampling. With lr 0 instead (c2_flow_v3), the backbone's gradients were
+    still computed and its dropout (0.1) stayed on. The caller must not call model.train() afterwards."""
+    if not hasattr(model, "sample_head"):
+        raise ValueError("freeze_backbone needs a model with a sample head")
+    for name, p in model.named_parameters():
+        p.requires_grad_(name.startswith("sample_head."))
+    model.eval()
+
+
 class EMA:
     """Exponential moving average of the trainable weights, for val evals and the saved models.
 

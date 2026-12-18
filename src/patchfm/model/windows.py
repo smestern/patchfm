@@ -103,10 +103,14 @@ def has_spike(store: ShardStore, windows: np.ndarray, context_len: int) -> np.nd
 
 def sample_with_spikes(store: ShardStore, rng: np.random.Generator, n: int, length: int, context_len: int,
                        spike_frac: float, max_rounds: int = 200, **filters) -> tuple[np.ndarray, np.ndarray]:
-    """n windows like store.sample_windows, but round(spike_frac * n) of them drawn among windows with a
-    spike in the horizon (rejection sampling; ~9% of training windows have one). The rest are ordinary
-    draws, so the natural mix stays in the batch."""
-    k = int(round(spike_frac * n))
+    """n windows like store.sample_windows, but spike_frac * n of them drawn among windows with a spike in the
+    horizon (rejection sampling; ~9% of training windows have one). The rest are ordinary draws, so the
+    natural mix stays in the batch. A fraction of a window is drawn at random, so the share holds on average:
+    rounded, spike_frac 0.25 at batch size 2 was 0, and runs c2_ft_v7 to c2_flow_v3 had no oversampling."""
+    want = spike_frac * n
+    k = round(want)
+    if abs(want - k) > 1e-9:
+        k = int(want) + int(rng.random() < want - int(want))
     w, rows = store.sample_windows(rng, n - k, length, **filters)
     if k == 0:
         return w, rows

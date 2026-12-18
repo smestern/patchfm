@@ -48,8 +48,8 @@ from patchfm.model.sample_head import attach_sample_head
 from patchfm.model.spike_head import attach_spike_head
 from patchfm.model.chronos2 import META_FILE, forward, load_model, save_model, to_device
 from patchfm.model.evaluate import evaluate, headline, plot_examples
-from patchfm.model.training import (EMA, History, Stopper, deadline, find_last, load_train_state, load_yaml,
-                                    lr_factor, param_groups, plot_progress, save_last, shard_changes)
+from patchfm.model.training import (EMA, History, Stopper, deadline, find_last, freeze_backbone, load_train_state,
+                                    load_yaml, lr_factor, param_groups, plot_progress, save_last, shard_changes)
 from patchfm.model.windows import (PRENORMALIZED, SUPPORT_SEED, SupportSampler, WindowBatches, eval_windows,
                                    load_eval_set, load_eval_support, range_stats, save_eval_set)
 
@@ -135,7 +135,8 @@ def main() -> int:
                       layers=cfg.get("sample_layers", 3))
         if cfg.get("sample_kind", "energy") == "flow":
             attach_sample_head(model, store.rate_hz, kind="flow", scale=cfg.get("flow_scale", 0.02),
-                               transform=cfg.get("flow_transform", "arcsinh"), **common)
+                               transform=cfg.get("flow_transform", "arcsinh"),
+                               linear_scale=cfg.get("flow_linear_scale", 1.0), **common)
         else:
             attach_sample_head(model, store.rate_hz, kind="energy", noise_dim=cfg.get("sample_noise_dim", 32),
                                local_noise=cfg.get("sample_local_noise", False),
@@ -149,11 +150,20 @@ def main() -> int:
             sh.steps, sh.draws = cfg.get("flow_steps", sh.steps), cfg.get("flow_draws", sh.draws)
             sh.solver, sh.clip = cfg.get("flow_solver", sh.solver), cfg.get("flow_clip", sh.clip)
             sh.lowpass_khz = cfg.get("flow_lowpass_khz", sh.lowpass_khz)
+            label = sh.transform_label()
+            sh.set_transform(cfg.get("flow_transform", sh.transform), cfg.get("flow_scale", sh.scale),
+                             cfg.get("flow_linear_scale", sh.linear_scale))
+            if sh.transform_label() != label:
+                log(f"WARNING: the loaded flow head was trained on {label}; the config's scale is {sh.transform_label()}, "
+                    "which it has to learn again")
         else:
             sh.spike_weight = cfg.get("sample_spike_weight", 0.0)
             sh.diff_lags = tuple(int(k) for k in cfg.get("sample_diff_lags", ()) or ())
             sh.diff_weight = cfg.get("sample_diff_weight", 0.0)
-    model.train()
+    if cfg.get("freeze_backbone"):
+        freeze_backbone(model)
+    else:
+        model.train()
     opt = torch.optim.AdamW(param_groups(model, cfg["weight_decay"], cfg["lr"], cfg.get("embedder_lr_mult", 1.0),
                                          cfg.get("sample_lr")),
                             lr=cfg["lr"], fused=True)
@@ -217,7 +227,7 @@ def main() -> int:
     if hasattr(model, "sample_head"):
         sh = model.sample_head
         log(f"sample head ({sum(p.numel() for p in sh.parameters()) / 1e6:.2f}M parameters): {sh.n_samples} samples, "
-            + (f"flow matching x {sh.weight:g} ({'asinh' if sh.transform == 'arcsinh' else ''}(residual / {sh.scale:g}), "
+            + (f"flow matching x {sh.weight:g} ({sh.transform_label()}, "
                f"{sh.draws} noise draws per window, {sh.solver} sampler"
                + (f", residual clipped to +/-{sh.clip:g}" if sh.clip else "")
                + (f", low-passed at {sh.lowpass_khz:g} kHz" if sh.lowpass_khz else "") + ", "
@@ -225,7 +235,8 @@ def main() -> int:
             + (f", on differences at lags {list(sh.diff_lags)} x {sh.diff_weight:g}"
                if getattr(sh, "diff_weight", 0) else "")
             + (f", on van Rossum-filtered soft spikes x {sh.spike_weight:g}" if getattr(sh, "spike_weight", 0) else "")
-            + (" (backbone frozen to it)" if sh.detach_tokens else "")
+            + (" (only the head trains, on a frozen backbone in eval mode)" if cfg.get("freeze_backbone")
+               else " (backbone frozen to it)" if sh.detach_tokens else "")
             + f"; lr {cfg.get('sample_lr') or cfg['lr'] * cfg.get('embedder_lr_mult', 1.0):g}")
     workers = cfg["workers"]
     data = DataLoader(

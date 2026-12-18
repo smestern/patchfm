@@ -251,3 +251,45 @@ def test_flow_lowpass_smooths_samples_and_is_saved():
     torch.testing.assert_close(s, lowpass(raw, 25.0, 3.0))
     assert s.shape == raw.shape and s.diff().abs().mean() < raw.diff().abs().mean() / 2
     assert FlowHead(**head.saved_config()).lowpass_khz == 3.0
+
+
+def test_flow_transforms_invert_and_tame_errors_at_peaks():
+    """decode undoes encode for every transform; arcsinh_linear matches arcsinh near the median and turns the same
+    latent error into fewer mV at a spike's peak; a changed transform is saved."""
+    from patchfm.model.sample_head import TRANSFORMS, FlowHead
+    r = torch.cat([-torch.logspace(-4, 1, 60), torch.zeros(1), torch.logspace(-4, 1, 60)])
+    heads = {t: FlowHead(8, PATCH, "relu", samples_per_ms=25.0, width=32, layers=1, heads=2, transform=t)
+             for t in TRANSFORMS}
+    for h in heads.values():
+        torch.testing.assert_close(h.decode(h.encode(r)), r, rtol=1e-4, atol=1e-6)
+    a, b = heads["arcsinh"], heads["arcsinh_linear"]
+    near, peak = torch.tensor([0.01]), torch.tensor([4.5])
+    torch.testing.assert_close(a.encode(near), b.encode(near), rtol=0.03, atol=0.0)
+    err = [float(h.decode(h.encode(peak) + 0.1) - peak) for h in (a, b)]
+    assert err[1] < err[0] / 4
+    a.set_transform("arcsinh_linear", 0.02, 2.0)
+    again = FlowHead(**a.saved_config())
+    assert (again.transform, again.linear_scale) == ("arcsinh_linear", 2.0)
+    with pytest.raises(ValueError):
+        a.set_transform("log", 0.02)
+
+
+def test_freeze_backbone_trains_only_the_sample_head():
+    from patchfm.model.training import EMA, freeze_backbone, param_groups
+
+    class Net(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.body = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Dropout(0.5))
+            self.sample_head = torch.nn.Linear(4, 2)
+
+    net = Net()
+    freeze_backbone(net)
+    assert not net.training and not net.body[1].training
+    assert [n for n, p in net.named_parameters() if p.requires_grad] == ["sample_head.weight", "sample_head.bias"]
+    groups = param_groups(net, 0.01, 0.0, 50, 1e-3)
+    assert [g["lr"] for g in groups] == [1e-3, 1e-3] and EMA(net, 0.9).names == ["sample_head.weight", "sample_head.bias"]
+    net.sample_head(net.body(torch.ones(1, 4))).sum().backward()
+    assert net.body[0].weight.grad is None and net.sample_head.weight.grad is not None
+    with pytest.raises(ValueError):
+        freeze_backbone(net.body)

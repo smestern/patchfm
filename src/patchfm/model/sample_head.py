@@ -51,6 +51,12 @@ The same tails make spikes jagged: a latent jitter of fixed size grows with the 
 ones do. `lowpass_khz` smooths the finished samples (zero phase, so spike times stay put); at 3 kHz 67% pass. Smoothing
 the latent trace before decoding instead gave no better trade of peak height for smoothness.
 
+Transform "arcsinh_linear" goes for the cause: x1 = asinh(r / scale) + r / linear_scale. Near the median it is the same
+as arcsinh; far out the linear term takes over, so a latent error costs a fixed number of mV instead of a fixed
+fraction of the distance. With linear_scale 1 (18.5 mV) a latent error of 0.1 at a typical recorded peak is 1.4 mV,
+where arcsinh makes it 5.4 (c2_flow_v3's spikes varied in height by 8-10 mV within a trace, recorded ones by 0.4).
+It has no closed-form inverse; decode solves for it.
+
 local_noise is off by default: with independent noise per patch (c2_smp_smoke, 300 steps) the samples grew jagged
 5-10 mV blips on quiet traces, patches varying on their own, which the dV/dt detector counts as spikes. With one
 noise vector per sample, any variation has to come out of the transformer as one trajectory.
@@ -165,13 +171,17 @@ def lowpass(x: torch.Tensor, samples_per_ms: float, cutoff_khz: float) -> torch.
     return nn.functional.conv1d(padded.reshape(-1, 1, padded.shape[-1]), k[None, None]).reshape(x.shape)
 
 
+TRANSFORMS = ("arcsinh", "linear", "arcsinh_linear")
+
+
 class FlowHead(nn.Module):
     kind = "flow"
 
     def __init__(self, d_model: int, patch: int, act: str, samples_per_ms: float, n_samples: int = 8,
                  width: int = 256, layers: int = 3, heads: int = 4, weight: float = 1.0, steps: int = 32,
                  draws: int = 4, scale: float = 0.02, transform: str = "arcsinh", detach_tokens: bool = False,
-                 solver: str = "euler", clip: float | None = None, lowpass_khz: float | None = None):
+                 solver: str = "euler", clip: float | None = None, lowpass_khz: float | None = None,
+                 linear_scale: float = 1.0):
         super().__init__()
         self.config = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         self.inp_tokens = nn.Linear(d_model, width)
@@ -185,28 +195,48 @@ class FlowHead(nn.Module):
         self.out = nn.Linear(width, patch)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
-        if transform not in ("arcsinh", "linear"):
-            raise ValueError(f"transform must be arcsinh or linear, got {transform!r}")
-        self.transform = transform
+        self.set_transform(transform, scale, linear_scale)
         self.patch, self.samples_per_ms = patch, samples_per_ms
         self.n_samples, self.weight, self.steps, self.draws = n_samples, weight, steps, draws
-        self.scale, self.detach_tokens = scale, detach_tokens
+        self.detach_tokens = detach_tokens
         if solver not in ("euler", "heun"):
             raise ValueError(f"solver must be euler or heun, got {solver!r}")
         self.solver, self.clip, self.lowpass_khz = solver, clip, lowpass_khz
         self.tokens = None                               # the quantile head's input, set by the hook
 
+    def set_transform(self, transform: str, scale: float, linear_scale: float = 1.0) -> None:
+        """The residual's scale (see encode). A trained head's weights belong to the one it was trained with."""
+        if transform not in TRANSFORMS:
+            raise ValueError(f"transform must be one of {TRANSFORMS}, got {transform!r}")
+        self.transform, self.scale, self.linear_scale = transform, scale, linear_scale
+
+    def transform_label(self) -> str:
+        return {"arcsinh": f"asinh(residual / {self.scale:g})", "linear": f"residual / {self.scale:g}",
+                "arcsinh_linear": f"asinh(residual / {self.scale:g}) + residual / {self.linear_scale:g}"}[self.transform]
+
     def saved_config(self) -> dict:
-        return {**self.config, "weight": self.weight, "n_samples": self.n_samples, "steps": self.steps,
+        return {**self.config, "transform": self.transform, "scale": self.scale, "linear_scale": self.linear_scale,
+                "weight": self.weight, "n_samples": self.n_samples, "steps": self.steps,
                 "draws": self.draws, "detach_tokens": self.detach_tokens, "solver": self.solver, "clip": self.clip,
                 "lowpass_khz": self.lowpass_khz}
 
     def encode(self, residual: torch.Tensor) -> torch.Tensor:
         x = residual / self.scale
-        return torch.asinh(x) if self.transform == "arcsinh" else x
+        if self.transform == "linear":
+            return x
+        x = torch.asinh(x)
+        return x + residual / self.linear_scale if self.transform == "arcsinh_linear" else x
 
     def decode(self, x: torch.Tensor) -> torch.Tensor:
-        return self.scale * (torch.sinh(x) if self.transform == "arcsinh" else x)
+        if self.transform == "arcsinh_linear":
+            # |x| = u + a sinh(u) for u = asinh(|r| / scale): increasing and convex, and both starting guesses are at or
+            # above the root, so Newton's steps go down to it
+            a, y = self.scale / self.linear_scale, x.abs()
+            u = torch.minimum(y, torch.asinh(y / a))
+            for _ in range(12):
+                u = u - (u + a * torch.sinh(u) - y) / (1 + a * torch.cosh(u))
+            x = torch.sign(x) * u
+        return self.scale * (x if self.transform == "linear" else torch.sinh(x))
 
     def _patches(self, x: torch.Tensor, p: int) -> torch.Tensor:
         """[..., H <= p * patch] -> [..., p, patch], zero padded."""
