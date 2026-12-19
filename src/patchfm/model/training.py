@@ -54,38 +54,45 @@ def lr_factor(cfg: dict):
 
 
 def param_groups(model, weight_decay: float, lr: float | None = None, embedder_lr_mult: float = 1.0,
-                 sample_lr: float | None = None) -> list[dict]:
+                 sample_lr: float | None = None, reader_lr: float | None = None) -> list[dict]:
     """No weight decay on norms, biases and token embeddings. A cell embedder and a spike head (trained from
     scratch, unlike the pretrained backbone) get their own groups at lr * embedder_lr_mult; a sample head its own
     at sample_lr (default the same), so a head learning from zero can run faster than a backbone kept near its
-    fine-tuned weights."""
+    fine-tuned weights, and a cell reader its own at reader_lr (default sample_lr's)."""
     groups = {}
     for name, p in model.named_parameters():
         if p.requires_grad:
-            kind = 2 if name.startswith("sample_head.") else int(name.startswith(("cell_embedder.", "spike_head.")))
+            kind = (3 if name.startswith("cell_reader.") else 2 if name.startswith("sample_head.")
+                    else int(name.startswith(("cell_embedder.", "spike_head."))))
             groups.setdefault((kind, p.ndim >= 2 and not name.startswith("shared")), []).append(p)
     out = []   # backbone decay / no decay first, then the heads, so saved optimizer states still line up
-    for kind, decays in ((0, True), (0, False), (1, True), (1, False), (2, True), (2, False)):
+    for kind, decays in ((0, True), (0, False), (1, True), (1, False), (2, True), (2, False), (3, True), (3, False)):
         params = groups.get((kind, decays))
         if not params:
             continue
         g = {"params": params, "weight_decay": weight_decay if decays else 0.0}
         if kind and lr is not None:
             g["lr"] = lr * embedder_lr_mult
-        if kind == 2 and sample_lr is not None:
+        if kind >= 2 and sample_lr is not None:
             g["lr"] = sample_lr
+        if kind == 3 and reader_lr is not None:
+            g["lr"] = reader_lr
         out.append(g)
     return out
 
 
 def freeze_backbone(model) -> None:
-    """Train the sample head alone: nothing else gets gradients, and the model goes into eval mode, so the head learns
-    from the tokens and medians it will see when sampling. With lr 0 instead (c2_flow_v3), the backbone's gradients were
+    """Train the sample head alone, or, with a cell reader, everything after the encoder (reader, quantile head, spike and
+    sample heads), whose input the reader changes. Nothing else gets gradients, and the model goes into eval mode, so the
+    heads learn from the tokens and medians they will see when sampling. With lr 0 instead (c2_flow_v3), the backbone's gradients were
     still computed and its dropout (0.1) stayed on. The caller must not call model.train() afterwards."""
     if not hasattr(model, "sample_head"):
         raise ValueError("freeze_backbone needs a model with a sample head")
+    train = ("sample_head.",)
+    if hasattr(model, "cell_reader"):
+        train += ("cell_reader.", "output_patch_embedding.", "spike_head.")
     for name, p in model.named_parameters():
-        p.requires_grad_(name.startswith("sample_head."))
+        p.requires_grad_(name.startswith(train))
     model.eval()
 
 
@@ -136,12 +143,12 @@ class EMA:
 
     def load_state_dict(self, st: dict) -> None:
         """Loads the averaged weights; the decay stays this EMA's (the config's)."""
-        if list(st["shadow"]) != self.names:
+        if set(st["shadow"]) != set(self.names):
             raise ValueError("saved EMA weights don't match the model's parameters")
         self.updates = st.get("updates", 0)
-        with torch.no_grad():
-            for s, v in zip(self.shadow, st["shadow"].values()):
-                s.copy_(v)
+        with torch.no_grad():   # by name: a part attached to a loaded model comes last, but not once it is loaded itself
+            for s, n in zip(self.shadow, self.names):
+                s.copy_(st["shadow"][n])
 
 
 # ---------------------------------------------------------------- checkpoints

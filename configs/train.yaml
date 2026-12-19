@@ -33,7 +33,7 @@ sample_weight: 1.0             # x the energy score of the voltage samples (mode
 sample_diff_lags: [1, 8, 64]   # the energy score of the samples' differences at these lags too: without it they turned into white noise (c2_smp_v1)
 sample_diff_weight: 1.0        # x the sum over those lags
 sample_spike_weight: 0.0       # > 0: x the energy score of their soft spike trains after van Rossum's filter (spike_emd_theta/width/rearm, spike_tau_ms)
-freeze_backbone: false         # true: only the sample head trains, on a frozen backbone without dropout (faster than lr 0, which still computes its gradients)
+freeze_backbone: false         # true: only the sample head trains (with a cell reader: all that comes after the encoder), on a frozen backbone without dropout (faster than lr 0, which still computes its gradients)
 sample_detach: false           # true: the energy score trains the head only, not the backbone
 sample_local_noise: false      # true: noise per patch as well as per sample (made jagged blips in c2_smp_smoke)
 sample_width: 256              # the head's transformer width, layers and noise size (fixed once the head exists)
@@ -44,6 +44,12 @@ sample_lr: null                # the head's peak LR (warmup and cosine as the re
 support_sweeps: 4              # windows from other sweeps of the same cell, for cell context (0 = off)
 support_mode: embed            # embed: through a small cell embedder (cheap) | rows: as extra Chronos-2 rows (~2x compute per support)
 support_candidates: 4          # each support window is the most stimulus-varied of this many draws
+support_pick: varied           # varied: windows drawn at random, the most stimulus-varied kept | spread: steps over the cell's range of currents and one window of each other kind of stimulus, so its firing pattern shows (needs stimuli.parquet: scripts/build_stimuli.py)
+rest_frac: 0.0                 # share of each batch that starts from rest just before a stimulus (steps, pulses, ramps, noise, chirps; else ~1% go from rest into a spiking step, none in 000008); needs stimuli.parquet
+cell_reader: false             # true: the forecast tokens also look up the support windows by cross-attention (patchfm.model.cell_embedder.CellReader); support_mode embed only
+reader_width: 256              # its transformer width and layers (fixed once it exists)
+reader_layers: 2
+reader_lr: null                # its peak LR; null: sample_lr's
 embedder_lr_mult: 50           # the embedder trains from scratch: lr x this (5e-4 here; the chronos-2-small A/Bs used 1e-3)
 context_len: 4096              # 164 ms at 25 kHz (pretrained max 8192)
 horizon: 4096                  # response to the next 164 ms of stimulus, in one pass (pretrained max 1024)

@@ -16,7 +16,7 @@ import torch
 from chronos.chronos2.model import Chronos2Model
 from chronos.chronos_bolt import InstanceNorm
 
-from patchfm.model.cell_embedder import load_cell_embedder, save_cell_embedder
+from patchfm.model.cell_embedder import load_cell_embedder, load_cell_reader, save_cell_embedder, save_cell_reader
 from patchfm.model.spike_emd import SpikeEMD
 from patchfm.model.sample_head import diff_energy_score, energy_score, load_sample_head, save_sample_head
 from patchfm.model.spike_head import load_spike_head, save_spike_head
@@ -68,6 +68,7 @@ def load_model(name_or_path, norm: str | None = None, device="cuda") -> tuple[Ch
     model = model.to(device)
     if Path(name_or_path).is_dir():
         load_cell_embedder(model, Path(name_or_path))
+        load_cell_reader(model, Path(name_or_path))
         load_spike_head(model, Path(name_or_path))
         load_sample_head(model, Path(name_or_path))
     meta["norm"] = norm
@@ -80,7 +81,7 @@ def save_model(model: Chronos2Model, path: Path, meta: dict, horizon: int) -> No
     cc.max_output_patches = max(cc.max_output_patches, -(-horizon // PATCH))
     model.config.chronos_config = dict(cc.__dict__)
     path.mkdir(parents=True, exist_ok=True)
-    extras = [name for name in ("cell_embedder", "spike_head", "sample_head") if hasattr(model, name)]
+    extras = [name for name in ("cell_embedder", "cell_reader", "spike_head", "sample_head") if hasattr(model, name)]
     if extras:   # saved on their own; Chronos2Model.from_pretrained doesn't know them
         model.save_pretrained(path, state_dict={k: v for k, v in model.state_dict().items()
                                                 if k.split(".")[0] not in extras})
@@ -88,6 +89,8 @@ def save_model(model: Chronos2Model, path: Path, meta: dict, horizon: int) -> No
         model.save_pretrained(path)
     if "cell_embedder" in extras:
         save_cell_embedder(model, path)
+    if "cell_reader" in extras:
+        save_cell_reader(model, path)
     if "spike_head" in extras:
         save_spike_head(model, path)
     if "sample_head" in extras:
@@ -162,7 +165,7 @@ def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh", spik
     drop = {"embed_support", "spike_train", "resp_loc_scale"} | ({"future_target"} if loss_space == "linear" else set())   # linear: skip its own loss
     context = batch["context"][is_target]
     batch = {k: v for k, v in batch.items() if k not in drop}
-    has_embedder = hasattr(model, "cell_embedder")
+    has_embedder, reader = hasattr(model, "cell_embedder"), getattr(model, "cell_reader", None)
     if has_embedder != (support is not None):
         raise ValueError("a model with a cell embedder needs the batch's embed_support, and only such a model takes it")
     if has_embedder:   # the cell vector goes onto every input token of the target response rows
@@ -170,9 +173,16 @@ def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh", spik
         bias = torch.zeros(len(is_target), cell.shape[-1], device=cell.device, dtype=cell.dtype)
         bias[is_target] = cell
         model.encoder.row_bias = bias
+    if reader is not None:   # the forecast tokens look up the support sweeps, with the stimulus at their own time
+        if support is None:
+            raise ValueError("a model with a cell reader needs the batch's embed_support")
+        stim = batch["future_covariates"][torch.nonzero(is_target).squeeze(-1) - 1]     # its row comes just before
+        reader.pending = (support, stim, is_target)
     try:
         res = model(**batch)
     finally:
+        if reader is not None:
+            reader.pending = None
         if has_embedder:
             model.encoder.row_bias = None
     q = res.quantile_preds[is_target]

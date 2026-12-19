@@ -23,6 +23,7 @@ import numpy as np
 
 from patchfm import paths
 from patchfm.data.shards import ShardStore
+from patchfm.data.stimuli import load_stimuli
 from patchfm.model.calibration import load_calibration
 from patchfm.model.chronos2 import load_model, quantile_levels
 from patchfm.model.evaluate import evaluate, headline, plot_examples, summarize
@@ -81,7 +82,8 @@ def main() -> int:
                            heldout=heldout, seed=args.seed)
     support = None
     if meta.get("support_sweeps"):   # windows from other sweeps of each window's cell, as in training
-        support = SupportSampler(store, args.context + args.horizon, split=split, clamp_modes=args.clamp_modes).sample(
+        support = SupportSampler(store, args.context + args.horizon, split=split, clamp_modes=args.clamp_modes,
+                                 stimuli=load_stimuli(store) if meta.get("support_pick") == "spread" else None).sample(
             np.random.default_rng([args.seed, SUPPORT_SEED]), rows, meta["support_sweeps"],
             meta.get("support_candidates", 8))
     print(f"{len(rows)} {args.split} windows loaded in {time.time() - t0:.0f} s; evaluating {args.model} "

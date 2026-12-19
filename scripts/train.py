@@ -42,7 +42,8 @@ from torch.utils.tensorboard import SummaryWriter
 
 from patchfm import paths
 from patchfm.data.shards import ShardStore, _git_commit
-from patchfm.model.cell_embedder import attach_cell_embedder
+from patchfm.data.stimuli import load_stimuli
+from patchfm.model.cell_embedder import attach_cell_embedder, attach_cell_reader
 from patchfm.model.spike_emd import SpikeEMD
 from patchfm.model.sample_head import attach_sample_head
 from patchfm.model.spike_head import attach_spike_head
@@ -116,6 +117,7 @@ def main() -> int:
                 clamp_modes=cfg["clamp_modes"], loss_space=loss_space, ema_decay=cfg.get("ema_decay", 0),
                 support_sweeps=cfg.get("support_sweeps", 0), support_mode=cfg.get("support_mode", "rows"),
                 support_candidates=cfg.get("support_candidates", 8), spike_frac=cfg.get("spike_frac", 0.0),
+                support_pick=cfg.get("support_pick", "varied"), rest_frac=cfg.get("rest_frac", 0.0),
                 spike_weight=cfg.get("spike_weight", 0.0), spike_tau_ms=cfg.get("spike_tau_ms", 5.0),
                 spike_loss=cfg.get("spike_loss", "vr"),
                 spike_emd=SpikeEMD(weight=cfg.get("spike_emd_weight", 0.0), theta_mV=cfg.get("spike_emd_theta_mV", 0.0),
@@ -126,6 +128,10 @@ def main() -> int:
     spike_emd = SpikeEMD(**meta["spike_emd"])
     if meta["support_sweeps"] and meta["support_mode"] == "embed" and not hasattr(model, "cell_embedder"):
         attach_cell_embedder(model)   # a checkpoint that has one brings it along (load_model)
+    if cfg.get("cell_reader") and not hasattr(model, "cell_reader"):
+        if not (meta["support_sweeps"] and meta["support_mode"] == "embed"):
+            p.error("cell_reader needs support_sweeps > 0 and support_mode: embed")
+        attach_cell_reader(model, width=cfg.get("reader_width", 256), layers=cfg.get("reader_layers", 2))
     if meta["spike_weight"] and not hasattr(model, "spike_head"):
         attach_spike_head(model, store.rate_hz, tau_ms=meta["spike_tau_ms"], loss_kind=meta["spike_loss"])
     if hasattr(model, "spike_head"):
@@ -167,7 +173,7 @@ def main() -> int:
     else:
         model.train()
     opt = torch.optim.AdamW(param_groups(model, cfg["weight_decay"], cfg["lr"], cfg.get("embedder_lr_mult", 1.0),
-                                         cfg.get("sample_lr")),
+                                         cfg.get("sample_lr"), cfg.get("reader_lr")),
                             lr=cfg["lr"], fused=True)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_factor(cfg))
     ema = EMA(model, cfg["ema_decay"]) if cfg.get("ema_decay") else None
@@ -209,7 +215,10 @@ def main() -> int:
         log(f"EMA of the weights (decay {ema.decay}) starts here, from the step-{step} weights")
     k_support, support_mode, n_cand = meta["support_sweeps"], meta["support_mode"], cfg.get("support_candidates", 8)
     if meta["spike_frac"]:
-        log(f"{meta['spike_frac']:.0%} of each batch is drawn among windows with a spike in the horizon")
+        log(f"{meta['spike_frac']:.0%} of each batch is drawn among windows with a spike in the horizon"
+            + (", apart from the windows from rest" if meta["rest_frac"] else ""))
+    if meta["rest_frac"]:
+        log(f"{meta['rest_frac']:.0%} of each batch starts from rest just before a stimulus")
     if meta["spike_weight"]:
         head_loss = (f"van Rossum loss (tau {model.spike_head.tau / (store.rate_hz * 1e-3):g} ms)"
                      if meta["spike_loss"] == "vr" else "earth mover's loss (counts kept, mean over the horizon)")
@@ -223,7 +232,11 @@ def main() -> int:
         log(f"each example gets {k_support} support window(s) from other sweeps of the same cell, "
             + ("through a cell embedder "
                f"({sum(p.numel() for p in model.cell_embedder.parameters()) / 1e6:.2f}M parameters, "
-               f"lr x{cfg.get('embedder_lr_mult', 1.0):g})" if support_mode == "embed" else "as extra rows"))
+               f"lr x{cfg.get('embedder_lr_mult', 1.0):g})" if support_mode == "embed" else "as extra rows")
+            + (", showing steps over the cell's range of currents and its other kinds of stimulus" if meta["support_pick"] == "spread" else ""))
+    if hasattr(model, "cell_reader"):
+        log(f"cell reader ({sum(p.numel() for p in model.cell_reader.parameters()) / 1e6:.2f}M parameters): the forecast "
+            f"tokens look up the support windows; lr {cfg.get('reader_lr') or cfg.get('sample_lr') or cfg['lr']:g}")
 
     needs_mV = hasattr(model, "sample_head") and bool(getattr(model.sample_head, "spike_weight", 0))   # resp_loc_scale
     if hasattr(model, "sample_head"):
@@ -240,7 +253,7 @@ def main() -> int:
             + (f", on differences at lags {list(sh.diff_lags)} x {sh.diff_weight:g}"
                if getattr(sh, "diff_weight", 0) else "")
             + (f", on van Rossum-filtered soft spikes x {sh.spike_weight:g}" if getattr(sh, "spike_weight", 0) else "")
-            + (" (only the head trains, on a frozen backbone in eval mode)" if cfg.get("freeze_backbone")
+            + (" (only what comes after the encoder trains, on a frozen backbone in eval mode)" if cfg.get("freeze_backbone")
                else " (backbone frozen to it)" if sh.detach_tokens else "")
             + f"; lr {cfg.get('sample_lr') or cfg['lr'] * cfg.get('embedder_lr_mult', 1.0):g}")
     workers = cfg["workers"]
@@ -248,7 +261,8 @@ def main() -> int:
         WindowBatches(shards, batch_size=bs, context_len=C, horizon=H, norm=cfg["norm"], seed=[cfg["seed"], step],
                       clamp_modes=cfg["clamp_modes"], norm_stats=meta["norm_stats"], support_sweeps=k_support,
                       support_mode=support_mode, support_candidates=n_cand, spike_frac=meta["spike_frac"],
-                      spike_train=hasattr(model, "spike_head"), spike_emd=bool(spike_emd.weight) or needs_mV),
+                      spike_train=hasattr(model, "spike_head"), spike_emd=bool(spike_emd.weight) or needs_mV,
+                      rest_frac=meta["rest_frac"], support_pick=meta["support_pick"]),
         batch_size=None, num_workers=workers, pin_memory=True, persistent_workers=workers > 0,
         prefetch_factor=4 if workers else None)
     val_path = run_dir / "val_set.npz"
@@ -264,7 +278,8 @@ def main() -> int:
                                     seed=cfg["eval_seed"])
         val_support = None
         if k_support:   # its own rng, so the val windows are the same as a run without support
-            val_support = SupportSampler(store, C + H, split="val", clamp_modes=cfg["clamp_modes"]).sample(
+            val_support = SupportSampler(store, C + H, split="val", clamp_modes=cfg["clamp_modes"],
+                                         stimuli=load_stimuli(store) if meta["support_pick"] == "spread" else None).sample(
                 np.random.default_rng([cfg["eval_seed"], SUPPORT_SEED]), val_r, k_support, n_cand)
         save_eval_set(val_path, store, val_w, val_r, val_support)
     writer = SummaryWriter(run_dir / "tb", purge_step=step + 1 if ckpt else 0)
