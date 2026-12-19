@@ -40,7 +40,8 @@ NORMS = ("fixed", "anchored", "instance")
 PRENORMALIZED = ("fixed", "anchored")   # normalized here, with Chronos-2's own scaling off (chronos2.FixedNorm)
 SUPPORT_SEED = 7919   # extra rng seed component for support draws, separate from the target windows
 SUPPORT_MODES = ("rows", "embed")   # support windows as extra known rows, or to the cell embedder
-SUPPORT_PICKS = ("varied", "spread")   # the windows whose stimulus varies most, or one per kind and range of currents
+# The windows whose stimulus varies most; one per kind and range of currents; or half of them nearest to the target's
+SUPPORT_PICKS = ("varied", "spread", "near")
 # Windows from rest, by kind of stimulus. Evenly over sweeps, 000008's steps would be most of them.
 REST_SHARES = {"step": 0.5, "pulse": 0.2, "wave": 0.2, "ramp": 0.1}
 
@@ -239,11 +240,19 @@ class SupportSampler:
     current on it goes into depolarization block, shows there; random windows told the cell's rest but hardly its
     firing (ridge probes of c2_flow_v4's cell vector: R2 0.5-0.9 and 0.06-0.2). Each other kind of stimulus the cell
     has (pulses, ramps, waves) gets one window, up to half of the k. A cell with no stimuli gets windows as above.
+
+    With `near` as well, up to half of the k windows come from the sweeps most like the target: the same kind of stimulus,
+    nearest in current ("near"; the current to simulate is known, so this gives nothing away). Spread over 1500 pA,
+    the nearest of 8 windows was typically 60 pA off, and c2_flow_v5's spike counts were twice as far off where it was
+    far than where it was near. The same model with 4 near windows: correlation with the recorded counts of 72 whole
+    sweeps 0.87 instead of 0.79.
     """
 
     def __init__(self, store: ShardStore, length: int, *, split=None, clamp_modes=None, heldout: bool | None = None,
-                 stimuli=None):
-        self.store, self.length = store, length
+                 stimuli=None, near: bool = False):
+        if near and stimuli is None:
+            raise ValueError("near support windows need stimuli")
+        self.store, self.length, self.near = store, length, near
         self.stimuli = None if stimuli is None else {c: stimuli[c].to_numpy() for c in ("kind", "on", "off", "amp")}
         rows = store.rows(split, clamp_modes, heldout, min_length=length)
         cells = store.sweeps["cell_idx"].to_numpy()[rows]
@@ -253,9 +262,10 @@ class SupportSampler:
         self.end = np.append(self.start[1:], len(self.rows))
         self.weight = (store.sweeps["length"].to_numpy()[self.rows] - length + 1).astype(np.float64)
 
-    def sample(self, rng: np.random.Generator, rows: np.ndarray, k: int = 1,
-               candidates: int = 8) -> tuple[np.ndarray, np.ndarray]:
-        """(windows [n, k, length, 2] in mV/pA, rows [n, k]) for target rows [n]."""
+    def sample(self, rng: np.random.Generator, rows: np.ndarray, k: int = 1, candidates: int = 8,
+               vary_near: bool = False) -> tuple[np.ndarray, np.ndarray]:
+        """(windows [n, k, length, 2] in mV/pA, rows [n, k]) for target rows [n]. vary_near draws the number of near
+        windows from 0 to k // 2 (for training: a cell may have no sweep near the current to simulate)."""
         lengths = self.store.sweeps["length"].to_numpy()
         target_cells = self.store.sweeps["cell_idx"].to_numpy()[rows]
         out_w = np.empty((len(rows), k, self.length, 2), np.float32)
@@ -266,7 +276,8 @@ class SupportSampler:
                 raise ValueError(f"cell {cell} has no eligible sweeps for support")
             cand, wts = self.rows[self.start[j]:self.end[j]], self.weight[self.start[j]:self.end[j]].copy()
             if self.stimuli is not None:
-                got = self._spread(rng, cand[cand != row], k)
+                n_near = 0 if not self.near else int(rng.integers(k // 2 + 1)) if vary_near else k // 2
+                got = self._at_work(rng, row, cand[cand != row], k, n_near)
                 if got is not None:
                     out_w[i], out_r[i] = got
                     continue
@@ -281,8 +292,34 @@ class SupportSampler:
         return out_w, out_r
 
 
-    def _spread(self, rng: np.random.Generator, cand: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray] | None:
+    def _at_work(self, rng: np.random.Generator, row: int, cand: np.ndarray, k: int,
+                 n_near: int = 0) -> tuple[np.ndarray, np.ndarray] | None:
         kind, on, off, amp = (self.stimuli[c] for c in ("kind", "on", "off", "amp"))
+        near = cand[:0]
+        if n_near and kind[row]:
+            near = cand[kind[cand] == kind[row]]
+            near = near[rng.permutation(len(near))]          # equal currents in random order
+            near = near[np.argsort(np.abs(amp[near] - amp[row]), kind="stable")][:n_near]
+        pick = self._spread(rng, np.setdiff1d(cand, near, assume_unique=True) if len(near) else cand, k - len(near))
+        if pick is None and len(near):                       # nothing else to show: some sweeps twice
+            pick = self._spread(rng, cand, k - len(near))
+        if pick is None:
+            return None
+        pick = np.concatenate([near, pick])
+        u, inside = rng.random(k), rng.integers(on[pick], off[pick] + 1)
+        long = np.isin(kind[pick], (KINDS.index("ramp"), KINDS.index("wave")))
+        at = np.where(long, inside, np.where(u < 0.25, off[pick], on[pick]))
+        starts = at - rng.integers(self.length // 16, self.length // 2, k)
+        # a ramp's spikes come at its end: half of the ramp windows lead up to it
+        starts = np.where((kind[pick] == KINDS.index("ramp")) & (u < 0.5), off[pick] - self.length * 7 // 8, starts)
+        if len(near) and not long[0]:                        # near steps and pulses: the onset, and more of what follows
+            starts[:len(near)] = on[near] - rng.integers(self.length // 16, self.length // 4, len(near))
+        starts = np.clip(starts, 0, self.store.sweeps["length"].to_numpy()[pick] - self.length)
+        return np.stack([self.store.window(r, s, self.length) for r, s in zip(pick, starts)]), pick
+
+    def _spread(self, rng: np.random.Generator, cand: np.ndarray, k: int) -> np.ndarray | None:
+        """k sweeps of cand: one of each kind but steps, up to half, and steps spread over their currents."""
+        kind, amp = self.stimuli["kind"], self.stimuli["amp"]
         by_kind = [cand[kind[cand] == KINDS.index(name)] for name in ("step", "pulse", "ramp", "wave")]
         steps, others = by_kind[0], [c for c in by_kind[1:] if len(c)]
         if len(steps) == 0 and not others:
@@ -298,15 +335,7 @@ class SupportSampler:
             steps = steps[np.argsort(amp[steps], kind="stable")]
             edges = np.arange(m + 1) * len(steps) // m       # m parts, none empty: no sweep twice if there are m
             pick.extend(steps[rng.integers(edges[:-1], edges[1:])])
-        pick = np.array(pick, np.int64)
-        u, inside = rng.random(k), rng.integers(on[pick], off[pick] + 1)
-        long = np.isin(kind[pick], (KINDS.index("ramp"), KINDS.index("wave")))
-        at = np.where(long, inside, np.where(u < 0.25, off[pick], on[pick]))
-        starts = at - rng.integers(self.length // 16, self.length // 2, k)
-        # a ramp's spikes come at its end: half of the ramp windows lead up to it
-        starts = np.where((kind[pick] == KINDS.index("ramp")) & (u < 0.5), off[pick] - self.length * 7 // 8, starts)
-        starts = np.clip(starts, 0, self.store.sweeps["length"].to_numpy()[pick] - self.length)
-        return np.stack([self.store.window(r, s, self.length) for r, s in zip(pick, starts)]), pick
+        return np.array(pick, np.int64)
 
 
 def eval_windows(store: ShardStore, n: int, length: int, *, split="val", clamp_modes=None,
@@ -407,7 +436,8 @@ class WindowBatches(torch.utils.data.IterableDataset):
     best of support_candidates draws each), as rows or for the cell embedder (support_mode), drawn
     from a separate rng so the target windows are the same as without support; support_pick "spread" picks
     them to show the cell at work: steps over its range of currents and its other kinds of stimulus (SupportSampler,
-    stimuli). rest_frac of each batch starts from rest just before a stimulus (sample_from_rest). 
+    stimuli), "near" up to half of them nearest to the target's stimulus, how many varying from window to window.
+    rest_frac of each batch starts from rest just before a stimulus (sample_from_rest).
     spike_frac of each batch is drawn among windows with a spike in the horizon (sample_with_spikes). With spike_train,
     batches carry the horizon's spike trains (spike_trains) for a spike head's loss; with spike_emd, the response's
     loc/scale to mV (response_loc_scale) for the spike_emd loss.
@@ -436,10 +466,10 @@ class WindowBatches(torch.utils.data.IterableDataset):
         store = ShardStore(self.root, self.norm_stats)
         length = self.context_len + self.horizon
         filters = dict(split=self.split, clamp_modes=self.clamp_modes, heldout=self.heldout)
-        stimuli = load_stimuli(store) if self.rest_frac or self.support_pick == "spread" else None
+        stimuli = load_stimuli(store) if self.rest_frac or self.support_pick != "varied" else None
         if self.support_sweeps:
             sampler = SupportSampler(store, length, split=self.split, clamp_modes=self.clamp_modes, heldout=self.heldout,
-                                     stimuli=stimuli if self.support_pick == "spread" else None)
+                                     stimuli=stimuli if self.support_pick != "varied" else None, near=self.support_pick == "near")
             rng_support = np.random.default_rng([*self.seed, worker, SUPPORT_SEED])
         while True:
             n_rest = random_round(rng, self.rest_frac * self.batch_size) if self.rest_frac else 0
@@ -453,7 +483,7 @@ class WindowBatches(torch.utils.data.IterableDataset):
             support = None
             if self.support_sweeps:
                 support = prepare_support(store, sampler.sample(rng_support, rows, self.support_sweeps,
-                                                                self.support_candidates),
+                                                                self.support_candidates, vary_near=True),
                                           self.norm, self.context_len, length)
             batch = chronos2_batch(prepare(store, w, rows, self.norm, self.context_len), self.context_len, self.horizon,
                                    support, self.support_mode)

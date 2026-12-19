@@ -63,7 +63,9 @@ ever fall there (0.2% before 0.05, 0.005% before 0.02). c2_flow_v4 kept improvin
 30,000, but at t = 0 its loss on quiet windows went from 1.15 to 1.44 and the end point it predicted, which can't depend
 on the noise yet, varied with it by 0.58 instead of 0.34; quiet windows with a false spike went from 7% to 12%. The
 mean loss fell all the while. `grid_share` trains a share of the draws at times spread like the sampler's, u^grid_power.
-`t_min` is the remedy for a head trained without: until then, sampling uses the end point predicted at t_min.
+`t_min` is the remedy for a head trained without: until then, sampling uses the end point predicted at t_min. It still
+helped one trained with (c2_flow_v5, 0.05 instead of 0): spikes 1.7 mV too tall instead of 4.8 mV too short, 7.8 per
+spiking window instead of 7.3 (recorded 8.0).
 
 local_noise is off by default: with independent noise per patch (c2_smp_smoke, 300 steps) the samples grew jagged
 5-10 mV blips on quiet traces, patches varying on their own, which the dV/dt detector counts as spikes. With one

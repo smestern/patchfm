@@ -83,7 +83,8 @@ def main() -> int:
     support = None
     if meta.get("support_sweeps"):   # windows from other sweeps of each window's cell, as in training
         support = SupportSampler(store, args.context + args.horizon, split=split, clamp_modes=args.clamp_modes,
-                                 stimuli=load_stimuli(store) if meta.get("support_pick") == "spread" else None).sample(
+                                 stimuli=load_stimuli(store) if meta.get("support_pick", "varied") != "varied" else None,
+                                 near=meta.get("support_pick") == "near").sample(
             np.random.default_rng([args.seed, SUPPORT_SEED]), rows, meta["support_sweeps"],
             meta.get("support_candidates", 8))
     print(f"{len(rows)} {args.split} windows loaded in {time.time() - t0:.0f} s; evaluating {args.model} "

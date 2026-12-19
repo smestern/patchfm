@@ -233,7 +233,9 @@ def main() -> int:
             + ("through a cell embedder "
                f"({sum(p.numel() for p in model.cell_embedder.parameters()) / 1e6:.2f}M parameters, "
                f"lr x{cfg.get('embedder_lr_mult', 1.0):g})" if support_mode == "embed" else "as extra rows")
-            + (", showing steps over the cell's range of currents and its other kinds of stimulus" if meta["support_pick"] == "spread" else ""))
+            + {"spread": ", showing steps over the cell's range of currents and its other kinds of stimulus",
+               "near": ", up to half of them nearest to the target's stimulus, the others showing steps over the cell's "
+                       "range of currents and its other kinds of stimulus"}.get(meta["support_pick"], ""))
     if hasattr(model, "cell_reader"):
         log(f"cell reader ({sum(p.numel() for p in model.cell_reader.parameters()) / 1e6:.2f}M parameters): the forecast "
             f"tokens look up the support windows; lr {cfg.get('reader_lr') or cfg.get('sample_lr') or cfg['lr']:g}")
@@ -279,7 +281,8 @@ def main() -> int:
         val_support = None
         if k_support:   # its own rng, so the val windows are the same as a run without support
             val_support = SupportSampler(store, C + H, split="val", clamp_modes=cfg["clamp_modes"],
-                                         stimuli=load_stimuli(store) if meta["support_pick"] == "spread" else None).sample(
+                                         stimuli=load_stimuli(store) if meta["support_pick"] != "varied" else None,
+                                         near=meta["support_pick"] == "near").sample(
                 np.random.default_rng([cfg["eval_seed"], SUPPORT_SEED]), val_r, k_support, n_cand)
         save_eval_set(val_path, store, val_w, val_r, val_support)
     writer = SummaryWriter(run_dir / "tb", purge_step=step + 1 if ckpt else 0)

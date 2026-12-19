@@ -140,6 +140,29 @@ def test_spread_support_shows_the_other_kinds():
     assert r.shape == (1, 8) and 4 not in r
 
 
+def test_near_support_is_nearest_to_the_target():
+    store = Cell(others=3)
+    sampler = SupportSampler(store, 8192, stimuli=store.stimuli, near=True)
+    kind, counts = store.stimuli.kind.to_numpy(), []
+    for seed in range(20):
+        w, r = sampler.sample(np.random.default_rng(seed), np.array([4, 11]), 8)
+        near = r[0, :4]
+        assert 4 not in r[0] and len(set(r[0])) == 8                         # the target itself is never shown
+        np.testing.assert_array_equal(np.sort(np.abs(near - 4)), [1, 1, 2, 2])   # sweeps 20 pA apart, by current
+        on = (w[0, :4, :, STIM] > 0).argmax(1)
+        assert on.min() >= 8192 // 16 and on.max() < 8192 // 4               # their onsets, and what follows
+        assert (kind[r[0, 4:]] != 1).sum() == 2                              # the rest as before: half other kinds
+        assert 11 not in r[1] and (kind[r[1]] == 1).sum() == 6               # no other ramp: nothing near it to show
+        r = sampler.sample(np.random.default_rng(seed), np.array([4]), 8, vary_near=True)[1][0]
+        counts.append(next((j for j, x in enumerate(r) if kind[x] != 1 or abs(x - 4) > 2), 8))
+    assert min(counts) == 0 and max(counts) >= 4
+    store.rows = lambda *a, **k: np.array([3, 4, 5])                         # few sweeps: some are shown twice
+    r = SupportSampler(store, 8192, stimuli=store.stimuli, near=True).sample(np.random.default_rng(0), np.array([4]), 8)[1]
+    assert set(r[0]) == {3, 5}
+    with pytest.raises(ValueError, match="stimuli"):
+        SupportSampler(store, 8192, near=True)
+
+
 def test_stimuli_and_batches_on_real_shards(pilot_shards):
     t = build_stimuli(pilot_shards, workers=1)
     store = ShardStore(pilot_shards)
@@ -149,10 +172,11 @@ def test_stimuli_and_batches_on_real_shards(pilot_shards):
     x = store.sweep(i)
     np.testing.assert_array_equal(_read_sweep(store, i, 2.5), x[:int(2.5 * store.rate_hz)])
     assert abs(np.median(x[t.on[i]:t.off[i], STIM]) - np.median(x[:2500, STIM]) - t.amp[i]) < 3
-    b = next(iter(WindowBatches(pilot_shards, batch_size=4, context_len=2048, horizon=512, norm="fixed", seed=[0],
-                                clamp_modes=["CC"], support_sweeps=3, support_mode="embed", support_pick="spread",
-                                rest_frac=0.5)))
-    assert b["embed_support"].shape == (4, 3, 2560, 2) and b["context"].shape == (8, 2048)
+    for pick in ("spread", "near"):
+        b = next(iter(WindowBatches(pilot_shards, batch_size=4, context_len=2048, horizon=512, norm="fixed", seed=[0],
+                                    clamp_modes=["CC"], support_sweeps=3, support_mode="embed", support_pick=pick,
+                                    rest_frac=0.5)))
+        assert b["embed_support"].shape == (4, 3, 2560, 2) and b["context"].shape == (8, 2048)
     with pytest.raises(ValueError, match="support_pick"):
         WindowBatches(pilot_shards, batch_size=4, context_len=2048, horizon=512, norm="fixed", seed=[0], support_pick="x")
 
