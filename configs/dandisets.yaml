@@ -23,3 +23,45 @@ dandisets:
     title: "Patch-seq recordings from mouse visual cortex"
     pilot_path: "sub-599387254/sub-599387254_ses-601506492_icephys.nwb"  # 17.9 MB
     expected_assets: 4435
+  # Batch 2 (2026-12-24): new species, regions and labs for the causal simulator. Units checked on pilot files:
+  # 001281 and 001746 need unit_fix; the other three are stored correctly. 001893's CC sweeps end in long NaN tails (trimmed).
+  - id: "001893"
+    version: "0.260817.1647"
+    label: mouse_locus_coeruleus_patchseq
+    title: "Patch-seq profiling of mouse locus coeruleus norepinephrine neurons"
+    pilot_path: "sourcedata/raw/sub-1404832961/sub-1404832961_ses-1408904257_icephys.nwb"  # 28.9 MB
+    expected_assets: 105        # 96 NWB under sourcedata/raw/, plus BIDS sidecar files
+    clamp_modes: [CC, I0]   # current clamp only: the causal simulator uses no VC, and it saves disk
+  - id: "001065"
+    version: "0.241028.1559"
+    label: macaque_l5_et_patchseq
+    title: "Areal specializations in the morpho-electric and transcriptomic properties of layer 5 extratelencephalic neurons"
+    pilot_path: "sub-QN22-26-022/sub-QN22-26-022_ses-20220630T185351_icephys.nwb"  # 9.5 MB
+    expected_assets: 294
+    clamp_modes: [CC, I0]   # current clamp only: the causal simulator uses no VC, and it saves disk
+  - id: "001281"
+    version: "0.251110.1752"
+    label: human_supragranular_pyramidal
+    title: "Electrophysiology and Morphology of Human Cortical Supragranular Pyramidal Cells in a Wide Age Range"
+    pilot_path: "sub-140410/sub-140410_ses-1404102mg-1-2-2_icephys.nwb"  # 2.5 MB
+    expected_assets: 457
+    clamp_modes: [CC, I0]   # current clamp only: the causal simulator uses no VC, and it saves disk
+    # Response conversion is stored as 1e-12 on values already in volts (checked in 3 files, 2026-12-24); the stimulus is right.
+    # Sampled at 12.5, 50 or 100 kHz depending on the file.
+    unit_fix: {response_scale: 1.0e+12}
+  - id: "001746"
+    version: "0.260825.0222"
+    label: macaque_insula_patchseq
+    title: "Electrophysiological Dataset of Patch-seq Recording in non-Human Primate Anterior Insular Cortex"
+    pilot_path: "sub-Mfa220419/sub-Mfa220419_ses-sess-220419d3_obj-1evlzh4_icephys.nwb"  # 3.8 MB
+    expected_assets: 462
+    clamp_modes: [CC, I0]   # current clamp only: the causal simulator uses no VC, and it saves disk
+    # The stimulus is stored in pA but labelled amperes, conversion 1.0 (checked in 3 files, 2026-12-24); the response is right.
+    unit_fix: {stimulus_scale: 1.0e-12}
+  - id: "000636"
+    version: "0.241120.0510"
+    label: human_interneuron_patchseq
+    title: "Human interneuron patch-seq electrophysiology"
+    pilot_path: "sub-720619787/sub-720619787_ses-721231135_icephys.nwb"  # 12.3 MB
+    expected_assets: 706
+    clamp_modes: [CC, I0]   # current clamp only: the causal simulator uses no VC, and it saves disk

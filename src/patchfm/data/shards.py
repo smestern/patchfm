@@ -137,6 +137,8 @@ def build_dandiset(
     for old in data_dir.glob(f"{did}-*.npy"):  # full rebuild of this dandiset
         old.unlink()
 
+    if spec.clamp_modes:  # a per-dandiset narrower selection (e.g. CC/I0 only, to save disk)
+        cfg = {**cfg, "selection": {**cfg["selection"], "include_clamp_modes": list(spec.clamp_modes)}}
     flagged = flag_sweeps(index_sweeps[index_sweeps.dandiset_id == did])
     kept, excluded_idx = select_sweeps(flagged, cfg)
     files = index_files[index_files.dandiset_id == did].set_index("asset_path")
