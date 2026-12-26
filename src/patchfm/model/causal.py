@@ -261,7 +261,18 @@ class Block(nn.Module):
             raise ValueError("without a cache the tokens must start at position 0")
         a = F.scaled_dot_product_attention(q, k, v, is_causal=t > 1)
         x = x + self.proj(self._merge(a))
-        a = F.scaled_dot_product_attention(self._split(self.q_x(self.n2(x))), *mem_kv)
+        q = self._split(self.q_x(self.n2(x)))
+        m = mem_kv[0].shape[0]
+        if m == n:
+            a = F.scaled_dot_product_attention(q, *mem_kv)
+        else:       # rows share memories, g per memory, in memory order: their queries go in together, nothing copied
+            g = n // m
+            if g * m != n:
+                raise ValueError(f"{n} rows cannot share {m} memories equally")
+            h, d = q.shape[1], q.shape[3]
+            q = q.reshape(m, g, h, t, d).permute(0, 2, 1, 3, 4).reshape(m, h, g * t, d)
+            a = F.scaled_dot_product_attention(q, *mem_kv)
+            a = a.reshape(m, h, g, t, d).permute(0, 2, 1, 3, 4).reshape(n, h, t, d)
         x = x + self.proj_x(self._merge(a))
         return x + self.ff(self.n3(x))
 
@@ -598,17 +609,36 @@ class SimStepper:
     The stimulus of a patch has to be given before its voltage is drawn (token t gets the stimulus of patch t), so a
     caller that computes the stimulus from the voltage (a synapse, a dynamic clamp) can use the voltage up to the end of
     the previous patch. The state is the sliding-window cache of every block, the cell's memory, and the last patch
-    drawn (stretched model units). Arguments as simulate's; rows are independent cells, advanced together."""
+    drawn (stretched model units). Arguments as simulate's; rows are independent cells, advanced together.
+
+    cells [n] (optional): the support row each simulation row uses (support then holds m <= n cells, each used by the
+    same number of rows). Rows of one cell share its memory (about 12.6 MB per cell with 8 support windows), which
+    otherwise dominates the memory of large batches; each row is still its own simulation, with its own noise and
+    cache. support_chunk: encode the support this many cells at a time (memory)."""
 
     def __init__(self, model: CausalSim, support: torch.Tensor, ref_mV: torch.Tensor, *, steps: int = 16,
                  solver: str = "heun", clip: float | None = 6.5, noise: float = 1.0, context: int | None = None,
                  generator: torch.Generator | None = None, autocast: bool = True, graph: bool = True,
-                 history_noise: float = 0.0, latent_noise: float = 1.0, latent: torch.Tensor | None = None):
+                 history_noise: float = 0.0, latent_noise: float = 1.0, latent: torch.Tensor | None = None,
+                 cells: torch.Tensor | None = None, support_chunk: int | None = None):
         if solver not in ("euler", "heun"):
             raise ValueError(f"solver must be euler or heun, got {solver!r}")
         m, c, p = model, model.config, model.patch
         dev = support.device
-        n = support.shape[0]
+        self.order = self.inverse = None
+        if cells is None:
+            n, group = support.shape[0], 1
+        else:
+            cells = torch.as_tensor(cells, device=dev).long()
+            n, counts = len(cells), torch.bincount(cells, minlength=support.shape[0])
+            group = int(counts[0])
+            if len(counts) != support.shape[0] or (counts != group).any() or group == 0:
+                raise ValueError("every support cell must be used by the same number of rows")
+            self.order = torch.argsort(cells, stable=True)      # rows in cell order inside
+            self.inverse = torch.argsort(self.order)
+            ref_mV = ref_mV.to(dev)[self.order]
+            if latent is not None:
+                latent = latent.to(dev)[self.order]
         self.model, self.n, self.device = m, n, dev
         self.g = m.gain(ref_mV.to(dev))
         self.w = context or c["context"]
@@ -627,7 +657,13 @@ class SimStepper:
                 return m._integrate(x, ctx, steps, solver, bound)
             self.draw = draw
         with self._ac():
-            mem, cell = m.support(support)
+            if support_chunk:
+                parts = [m.support(support[a:a + support_chunk]) for a in range(0, support.shape[0], support_chunk)]
+                mem, cell = torch.cat([q[0] for q in parts]), torch.cat([q[1] for q in parts])
+            else:
+                mem, cell = m.support(support)
+            if group > 1:
+                cell = cell.repeat_interleave(group, 0)
             if c["latent_dim"]:
                 if latent is None:
                     mu, lv = m._prior(cell)
@@ -638,6 +674,12 @@ class SimStepper:
         self.cell = cell
         self.prev = torch.zeros(n, 1, p, device=dev)
         self.t = 0                                   # patches so far (prompt included)
+
+    def _in(self, x: torch.Tensor) -> torch.Tensor:
+        return x if self.order is None else x[self.order]
+
+    def _out(self, x: torch.Tensor) -> torch.Tensor:
+        return x if self.inverse is None else x[self.inverse]
 
     def _ac(self):
         return torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.autocast)
@@ -658,13 +700,13 @@ class SimStepper:
             raise ValueError("prime comes before the first step")
         if prompt_mV.shape[1] % p or not 0 < k <= self.w or prompt_stim_pA.shape != prompt_mV.shape:
             raise ValueError("the prompt must be a whole number of patches, within the context, with its stimulus")
-        v = m._v(m.stretch(prompt_mV.float().to(self.device), self.g)).reshape(self.n, k, p)
-        su = m._u(prompt_stim_pA.float().to(self.device))
+        v = m._v(m.stretch(self._in(prompt_mV.float().to(self.device)), self.g)).reshape(self.n, k, p)
+        su = m._u(self._in(prompt_stim_pA.float().to(self.device)))
         with self._ac():
             first = torch.arange(k, device=self.device) == 0
             self._run(m._tokens(m._shift(v), first, su, self.cell, self.sigma), 0)
         self.prev, self.t = v[:, -1:], k
-        return m.unstretch(m._mV(v.reshape(self.n, k * p)), self.g)
+        return self._out(m.unstretch(m._mV(v.reshape(self.n, k * p)), self.g))
 
     @torch.no_grad()
     def step(self, stim_pA: torch.Tensor) -> torch.Tensor:
@@ -672,7 +714,7 @@ class SimStepper:
         m, p, dev = self.model, self.model.patch, self.device
         if stim_pA.shape != (self.n, p):
             raise ValueError(f"a step takes a stimulus of shape ({self.n}, {p}), got {tuple(stim_pA.shape)}")
-        su = m._u(stim_pA.float().to(dev))
+        su = m._u(self._in(stim_pA.float().to(dev)))
         first = self._first if self.t == 0 else self._later
         with self._ac():
             h = self._run(m._tokens(self.prev, first, su, self.cell, self.sigma), self.t)
@@ -681,7 +723,7 @@ class SimStepper:
                 x = self.noise * torch.randn(self.n, p, device=dev, generator=self.generator)
                 new = self.prev[:, 0, -1:] + self.draw(x, ctx)
         self.prev, self.t = new[:, None], self.t + 1
-        return m.unstretch(m._mV(new), self.g)
+        return self._out(m.unstretch(m._mV(new), self.g))
 
 
 def n_params(model: nn.Module) -> int:

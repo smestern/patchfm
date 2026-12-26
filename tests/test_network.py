@@ -162,3 +162,40 @@ def test_the_causal_simulator_steps_inside_a_network():
     out = run(net, st, drive(net, 10, {(0, 0): 200.0}), volt[:, 2 * P - 1])
     assert np.isfinite(out["v"]).all() and out["v"].shape == (2, 10 * 25 // P * P)
     assert math.isfinite(out["ms_per_patch"])
+
+
+def test_random_connections_follow_their_rule():
+    from patchfm.network.population import draw_connections
+    rng = np.random.default_rng(0)
+    e, i = np.arange(0, 400), np.arange(400, 500)
+    c = draw_connections(rng, e, e, dict(p=0.1, receptor="AMPA", weight_nS=1.0, weight_cv=0.5, delay_ms=[0.5, 3.0]),
+                         1.28)
+    assert (c["pre"] != c["post"]).all()                       # no autapses
+    assert abs(len(c["pre"]) / (400 * 399) - 0.1) < 0.005
+    assert abs(c["weight_nS"].mean() - 1.0) < 0.02 and abs(c["weight_nS"].std() / c["weight_nS"].mean() - 0.5) < 0.03
+    assert c["delay_ms"].min() >= 1.28 and c["delay_ms"].max() <= 3.0
+    k = draw_connections(rng, i, e, dict(k=20, receptor="GABA_A", weight_nS=2.0), 1.28)
+    assert (np.bincount(k["post"], minlength=500)[e] == 20).all() and np.isin(k["pre"], i).all()
+    assert (k["weight_nS"] == 2.0).all()
+
+
+def test_recording_a_subset_and_capping_the_driving_force():
+    net = Network(3, [Connection(0, 1, "GABA_A", 50.0, 1.28), Connection(0, 2, "GABA_A", 50.0, 1.28)])
+    d = drive(net, 40, {(0, 0): 400.0})
+    full = run(net, LIF(3), d, torch.full((3,), -65.0))
+    net = Network(3, [Connection(0, 1, "GABA_A", 50.0, 1.28), Connection(0, 2, "GABA_A", 50.0, 1.28)])
+    part = run(net, LIF(3), d, torch.full((3,), -65.0), record_rows=[2, 0], offload_every=3)
+    assert part["v"].shape == (2, d.shape[1]) and part["spikes"].shape == (3, d.shape[1])
+    np.testing.assert_array_equal(part["v"], full["v"][[2, 0]])
+    np.testing.assert_array_equal(part["spikes"], full["spikes"])
+
+    class Peak(LIF):                                          # node 1 always ends its patch at +30 mV
+        def step(self, i):
+            out = super().step(i)
+            out[1, -1] = 30.0
+            return out
+    net = Network(3, [Connection(0, 1, "GABA_A", 50.0, 1.28)])
+    hot = run(net, Peak(3), d, torch.full((3,), -65.0))
+    net = Network(3, [Connection(0, 1, "GABA_A", 50.0, 1.28)])
+    capped = run(net, Peak(3), d, torch.full((3,), -65.0), v_drive_max_mV=-40.0)
+    assert hot["i_syn"][1].min() < 2 * capped["i_syn"][1].min() < 0      # (-70 - 30) against (-70 + 40)

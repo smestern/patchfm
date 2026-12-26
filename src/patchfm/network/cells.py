@@ -133,14 +133,21 @@ def find_rest(store: ShardStore, stimuli: pd.DataFrame, cell_idx: int, length: i
     return None
 
 
+def _any_in(want, have) -> bool:
+    """want: a substring or a list of them (any matches), case ignored."""
+    want = [want] if isinstance(want, str) else list(want)
+    have = str(have).lower()
+    return any(w.lower() in have for w in want)
+
+
 def _matches(meta: pd.Series, stats: dict | None, f: dict) -> bool:
-    if f.get("genotype") and f["genotype"].lower() not in str(meta["genotype"]).lower():
+    if f.get("genotype") and not _any_in(f["genotype"], meta["genotype"]):
         return False
     if f.get("species") and f["species"].lower() not in str(meta["species"]).lower():
         return False
     if stats is None:
         return True
-    lims = [("min_rate_hz", "max_rate_hz", 1), ("max_width_ms", "width_ms", -1), ("min_width_ms", "width_ms", 1),
+    lims = [("min_rate_hz", "max_rate_hz", 1), ("max_rate_hz", "max_rate_hz", -1), ("max_width_ms", "width_ms", -1), ("min_width_ms", "width_ms", 1),
             ("min_rin_MOhm", "rin_MOhm", 1), ("max_rin_MOhm", "rin_MOhm", -1)]
     for key, col, sign in lims:
         if f.get(key) is not None:
@@ -161,15 +168,15 @@ def candidates(store: ShardStore, f: dict) -> np.ndarray:
         m &= (c["split"] == f["split"]).to_numpy()
     for key in ("genotype", "species"):
         if f.get(key):
-            m &= c[key].astype(str).str.lower().str.contains(f[key].lower(), regex=False).to_numpy()
+            m &= c[key].map(lambda x: _any_in(f[key], x)).to_numpy(bool)
     return c["cell_idx"].to_numpy()[m]
 
 
 def load_cells(store: ShardStore, picks: list, *, k: int = 8, prompt_len: int = 4096, seed: int = 0,
                ref_current_pA: float | None = None, max_tries: int = 200, stimuli: pd.DataFrame | None = None) -> CellSet:
     """One node per pick: a cell_uid (str), a cell_idx (int), or a dict of filters, of which a random cell is drawn
-    (dandisets, split, genotype and species substrings, min_rate_hz, max_width_ms, min_width_ms, min_rin_MOhm,
-    max_rin_MOhm; uid or cell_idx name one). A cell is never used twice. ref_current_pA: the current the reference
+    (dandisets, split, genotype and species substrings or lists of them, min_rate_hz, max_rate_hz, max_width_ms,
+    min_width_ms, min_rin_MOhm, max_rin_MOhm; uid or cell_idx name one). A cell is never used twice. ref_current_pA: the current the reference
     spike height is matched to (default 1.5 x the cell's rheobase, else 200 pA)."""
     stimuli = load_stimuli(store) if stimuli is None else stimuli
     rng = np.random.default_rng(seed)

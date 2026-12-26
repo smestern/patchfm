@@ -207,7 +207,7 @@ def main():
     print(f"{len(names)} nodes x {replicas} replicas, {dur_ms:.0f} ms, {len(conns)} connections, model {model_dir}",
           flush=True)
     out = run(net, stepper, torch.from_numpy(drive), v0, detector=det, generator=gen, i_clip_pA=cfg.get("i_clip_pA"),
-              progress_every=int(200 / (1000 * p / RATE)))
+              progress_every=int(200 / (1000 * p / RATE)), v_drive_max_mV=cfg.get("v_drive_max_mV"))
     print(f"done in {time.time() - t0:.0f} s ({out['ms_per_patch']:.1f} ms per 1.28 ms patch for {net.rows} cells)",
           flush=True)
 

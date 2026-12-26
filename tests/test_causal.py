@@ -149,6 +149,26 @@ def test_the_stepper_draws_what_simulate_draws():
         st.step(stim[:, :P + 1])
 
 
+def test_rows_sharing_a_cell_draw_what_copies_of_it_draw():
+    m = make()
+    stim, volt, sup = data(n=6)
+    cells = torch.tensor([1, 0, 1, 0, 0, 1])           # 3 rows per cell, interleaved
+    ref = torch.tensor([20.0, 25.0, 30.0, 35.0, 40.0, float("nan")])
+    kw = dict(steps=4, context=6, noise=0.0)            # no sampler noise: rows are comparable one to one
+
+    def roll(st):
+        parts = [st.prime(volt[:, :2 * P], stim[:, :2 * P])]
+        return torch.cat(parts + [st.step(stim[:, t * P:(t + 1) * P]) for t in range(2, 12)], 1)
+
+    copied = roll(m.stepper(sup[:2][cells], ref, **kw))
+    shared = roll(m.stepper(sup[:2], ref, cells=cells, **kw))
+    torch.testing.assert_close(shared, copied, atol=1e-4, rtol=1e-4)
+    chunked = roll(m.stepper(sup[:2], ref, cells=cells, support_chunk=1, **kw))
+    torch.testing.assert_close(chunked, copied, atol=1e-4, rtol=1e-4)
+    with pytest.raises(ValueError):
+        m.stepper(sup[:2], ref[:5], cells=torch.tensor([0, 0, 0, 1, 1]), **kw)
+
+
 def test_masked_patches_leave_the_loss_alone():
     m = make()
     stim, volt, sup = data()
