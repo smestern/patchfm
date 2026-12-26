@@ -129,6 +129,44 @@ def _read(f: h5py.File, path: str, n: int, conversion, offset) -> np.ndarray:
 
 # ---------------------------------------------------------------- per sweep
 
+def line_noise(resp_mV: np.ndarray, rate_hz: float) -> tuple[float, float]:
+    """Mains hum over the middle 70% of a sweep: (amplitude in mV at 50 or 60 Hz, whichever is larger; that amplitude
+    over the median amplitude at 30-400 Hz). NaNs for sweeps shorter than 0.3 s. Slow changes (step responses) are
+    removed first with a 40 ms moving mean; the amplitudes are measured at exactly 50 and 60 Hz and corrected for what
+    that removes (none at 50 Hz, 13% at 60 Hz). Spikes at a steady 50 or 60 Hz read as hum too: judge cells by their
+    sweeps without spikes (hum_cells)."""
+    n = len(resp_mV)
+    x = np.asarray(resp_mV[int(0.15 * n):int(0.85 * n)], dtype=np.float64)
+    w = int(rate_hz / 25)
+    if len(x) < 0.2 * rate_hz or not np.isfinite(x).all():
+        return float("nan"), float("nan")
+    x = x - np.median(x)
+    x = (x - np.convolve(x, np.ones(w) / w, "same"))[w // 2:-(w // 2)]
+    t = np.arange(len(x)) / rate_hz
+
+    def at(f0: float) -> float:
+        kept = 1 - np.sinc(f0 * w / rate_hz)       # what x minus a w-sample moving mean keeps of f0
+        return 2 * abs(np.mean(x * np.exp(-2j * np.pi * f0 * t))) / kept
+
+    f = np.fft.rfftfreq(len(x), 1 / rate_hz)
+    background = np.median(np.abs(np.fft.rfft(x))[(f > 30) & (f < 400)]) * 2 / len(x)
+    peak = max(at(50.0), at(60.0))
+    return float(peak), float(peak / background)
+
+
+def hum_cells(sweeps: pd.DataFrame, sel: dict) -> pd.Index:
+    """cell_uids to drop for mains hum: at least half (line_noise_cell_frac) of a cell's CC/I0 sweeps without spikes
+    (response_max below -20 mV), and at least 2 of them, have hum: line_ratio above line_noise_ratio and line_amp_mV
+    at least line_noise_min_mV. Its spiking sweeps hide the hum but carry it too, hence whole cells. Empty when the
+    config sets no line_noise_ratio or the table has no line_* columns."""
+    if "line_noise_ratio" not in sel or "line_ratio" not in sweeps:
+        return pd.Index([], name="cell_uid")
+    s = sweeps[sweeps.clamp_mode.isin(["CC", "I0"]) & (sweeps.response_max < -20) & sweeps.line_ratio.notna()]
+    hum = (s.line_ratio > sel["line_noise_ratio"]) & (s.line_amp_mV >= sel["line_noise_min_mV"])
+    g = hum.groupby(s.cell_uid).agg(["sum", "mean"])
+    return g.index[(g["sum"] >= 2) & (g["mean"] >= sel["line_noise_cell_frac"])]
+
+
 def process_sweep(f: h5py.File, row: dict, unit_fix: dict | None, cfg: dict) -> tuple[np.ndarray, dict]:
     """One indexed sweep -> (float16 [L, 2] stored values, metadata). Raises SweepExcluded."""
     mode = row["clamp_mode"]
@@ -217,6 +255,8 @@ def process_sweep(f: h5py.File, row: dict, unit_fix: dict | None, cfg: dict) -> 
         c = x[:, i].astype(np.float64)
         meta.update({f"{ch}_mean": c.mean(), f"{ch}_std": c.std(),
                      f"{ch}_min": c.min(), f"{ch}_max": c.max()})
+    if mode in ("CC", "I0"):   # mains hum; the shard build drops cells by it (hum_cells)
+        meta["line_amp_mV"], meta["line_ratio"] = line_noise(stored[:, 1].astype(np.float64), rate_out)
     return stored, meta
 
 

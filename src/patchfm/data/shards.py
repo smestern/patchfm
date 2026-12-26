@@ -25,7 +25,7 @@ import pandas as pd
 
 from patchfm import paths
 from patchfm.data.download import DandisetSpec
-from patchfm.data.preprocess import CHANNELS, DISPLAY, EXPECTED_UNITS, process_file, select_sweeps
+from patchfm.data.preprocess import CHANNELS, DISPLAY, EXPECTED_UNITS, hum_cells, process_file, select_sweeps
 from patchfm.data.qc import flag_sweeps
 
 FORMAT_VERSION = 1
@@ -183,6 +183,8 @@ def build_dandiset(
 
     excluded = pd.concat([excluded_idx, pd.DataFrame(excl_rows)], ignore_index=True)
     sweeps_df, cells_df = pd.DataFrame(sweep_rows), pd.DataFrame(cell_rows)
+    sweeps_df, cells_df, excluded = drop_cells(sweeps_df, cells_df, excluded, hum_cells(sweeps_df, cfg["selection"]),
+                                               "line_noise_cell")
     sweeps_df.to_parquet(part_dir / "sweeps.parquet", index=False)
     cells_df.to_parquet(part_dir / "cells.parquet", index=False)
     excluded.to_parquet(part_dir / "excluded.parquet", index=False)
@@ -193,6 +195,18 @@ def build_dandiset(
 
 
 # ---------------------------------------------------------------- merge parts -> global tables
+
+def drop_cells(sweeps: pd.DataFrame, cells: pd.DataFrame, excluded: pd.DataFrame, uids, reason: str):
+    """Move whole cells out of a part's tables: their sweeps go to excluded with this reason. Their data stays in the
+    shard files, unlisted."""
+    gone = sweeps.cell_uid.isin(uids)
+    if not gone.any():
+        return sweeps, cells, excluded
+    ex = sweeps.loc[gone, ["dandiset_id", "asset_path", "series_name", "clamp_mode", "stimulus_description"]].copy()
+    ex["reason"], ex["detail"] = reason, None
+    return (sweeps[~gone].reset_index(drop=True), cells[~cells.cell_uid.isin(uids)].reset_index(drop=True),
+            pd.concat([excluded, ex], ignore_index=True))
+
 
 def _git_commit() -> str | None:
     try:

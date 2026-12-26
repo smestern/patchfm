@@ -10,7 +10,7 @@ Stopping: Ctrl+C once (saves last/ after the step), a file named STOP in the run
 
 Run dir ($PATCHFM_RUNS_ROOT/<run_name>):
   progress.png, history.csv, train.log   curves, every logged number, everything printed
-  val/sim_step_NNNNNN.png                val sweeps simulated from their start next to the recordings
+  val/sim_step_NNNNNN.png                8 val sweeps from their start: recorded, 10-90% of sim_draws, 3 draws, median
   last/                                  model, optimizer and EMA for resuming
   best/, snapshots/step_NNNNNN/          EMA weights: lowest val loss, and every snapshot_every steps
 """
@@ -31,7 +31,8 @@ import yaml
 from torch.utils.data import DataLoader
 
 from patchfm import paths
-from patchfm.data.shards import _git_commit
+from patchfm.data.shards import ShardStore, _git_commit
+from patchfm.data.stimuli import KINDS, load_stimuli
 from patchfm.model.causal import MODEL_FILE, CausalSim, n_params, save
 from patchfm.model.sweeps import SweepBatches, fixed_batches
 from patchfm.model.training import EMA, History, Stopper, deadline, load_yaml, lr_factor
@@ -60,9 +61,10 @@ def batch_loss(model, b, input_noise=0.0, parts=False, weighted=True):
 
 
 @torch.no_grad()
-def validate(model, val: list[dict], dev) -> dict:
+def validate(model, val: list[dict], dev, groups: list[np.ndarray] | None = None) -> dict:
+    """groups: per batch, a label per window (its dandiset): adds val_<label>, the mean over those windows."""
     model.eval()
-    tot, spk, quiet, first, kl = [], [], [], [], []
+    tot, spk, quiet, first, kl, per_w = [], [], [], [], [], []
     for b in val:
         b = to_dev(b, dev)
         torch.manual_seed(0)
@@ -72,47 +74,98 @@ def validate(model, val: list[dict], dev) -> dict:
         spk.append(per[b["spiky"]].cpu())
         quiet.append(per[~b["spiky"]].cpu())
         first.append(per[:, :4][b["mask"][:, :4]].cpu())           # the first 5 ms: where it starts from
+        per_w.append(per.float().nanmean(1).cpu().numpy())
     model.train()
     cat = lambda xs: float(torch.cat(xs).nanmean())
     out = {"val_loss": float(np.mean(tot)), "val_spike": cat(spk), "val_quiet": cat(quiet), "val_first": cat(first)}
+    if groups is not None:
+        w, g = np.concatenate(per_w), np.concatenate(groups)
+        out.update({f"val_{k}": float(np.nanmean(w[g == k])) for k in sorted(set(g))})
     return out if np.isnan(kl).all() else {**out, "val_kl": float(np.mean(kl))}
     # val_loss is unweighted; val_spike: patches with a spike and their neighbours; val_quiet: the rest
 
 
-@torch.no_grad()
-def draw_sims(model, val: list[dict], n: int, ms: float, out: Path, title: str, rate_hz: float, dev) -> None:
-    """Val windows that start where their sweep does, simulated from nothing but the stimulus and the support."""
-    picks = [(b, i) for b in val for i in range(len(b["rows"])) if b["starts"][i] == 0][:n]
+def pick_sims(val: list[dict], store: ShardStore, kinds: np.ndarray, n: int) -> list[tuple[int, int]]:
+    """n val windows that start where their sweep does, spread over stimulus kinds and dandisets: one of each kind
+    (rarest first), then one per dandiset, then new (dandiset, kind) pairs, then the rest in order. Fixed for the
+    run, so steps compare."""
+    cands = [(j, i) for j, b in enumerate(val) for i in range(len(b["rows"])) if b["starts"][i] == 0]
+    did = store.sweeps.dandiset_id.to_numpy()
+    key = lambda c: (did[val[c[0]]["rows"][c[1]]], int(kinds[val[c[0]]["rows"][c[1]]]))
+    counts = np.bincount([key(c)[1] for c in cands], minlength=len(KINDS))
+    picks: list[tuple[int, int]] = []
+
+    def take(new) -> None:
+        for c in cands:
+            if len(picks) < n and c not in picks and new(key(c), [key(q) for q in picks]):
+                picks.append(c)
+
+    for k in sorted({key(c)[1] for c in cands}, key=lambda k: counts[k]):
+        take(lambda ck, got, k=k: ck[1] == k and k not in [g[1] for g in got])
+    take(lambda ck, got: ck[0] not in [g[0] for g in got])
+    take(lambda ck, got: ck not in got)
+    take(lambda ck, got: True)
+    return sorted(picks, key=key)
+
+
+SAMPLE_COLORS = ("tab:green", "tab:purple", "tab:brown")
+
+
+def draw_sims(model, val: list[dict], picks: list[tuple[int, int]], store: ShardStore, kinds: np.ndarray, draws: int,
+              ms: float, history_noise: float, out: Path, title: str, dev) -> None:
+    """Each pick simulated `draws` times from the sweep's start (nothing but the stimulus and the support): the
+    recording, the 10-90% band and median of the draws, three of them, and their spike rate (upward crossings of
+    -10 mV, per ms, in 2 ms bins); the stimulus below. Two rows of four, as the c2 runs drew them."""
     if not picks:
         return
-    length = min(int(ms * rate_hz / 1000) // model.patch * model.patch, val[0]["stim"].shape[1])
-    stim = torch.from_numpy(np.stack([b["stim"][i, :length] for b, i in picks])).to(dev)
-    sup = torch.from_numpy(np.stack([b["support"][i] for b, i in picks])).to(dev)
-    ref = torch.from_numpy(np.array([b["ref"][i] for b, i in picks])).to(dev)
+    rate = store.rate_hz
+    length = min(int(ms * rate / 1000) // model.patch * model.patch, val[0]["stim"].shape[1])
+    take = lambda k: np.stack([val[j][k][i] for j, i in picks])
+    rep = lambda x: torch.from_numpy(np.asarray(x)).to(dev).repeat_interleave(draws, 0)
     model.eval()
-    both = model.simulate(stim.repeat(2, 1), sup.repeat(2, 1, 1, 1), ref.repeat(2),
-                          generator=torch.Generator(device=dev).manual_seed(0)).cpu().numpy()
-    sims = [both[:len(picks)], both[len(picks):]]
+    sims = model.simulate(rep(take("stim")[:, :length]), rep(take("support")), rep(take("ref")),
+                          generator=torch.Generator(device=dev).manual_seed(0), history_noise=history_noise)
     model.train()
-    t = np.arange(length) / rate_hz * 1000
-    fig, ax = plt.subplots(len(picks), 1, figsize=(14, 2.6 * len(picks)), squeeze=False)
-    for k, (b, i) in enumerate(picks):
-        a = ax[k, 0]
-        a.plot(t, b["volt"][i, :length], color="0.2", lw=0.8, label="recorded")
-        for s, (sim, col) in enumerate(zip(sims, ("tab:red", "tab:blue"))):
-            a.plot(t, sim[k], color=col, lw=0.7, alpha=0.8, label=f"simulated {s + 1}")
-        u = b["stim"][i, :length]
+    sims = sims.cpu().numpy().reshape(len(picks), draws, length)
+    t = np.arange(length) / rate * 1000
+    cols = 4
+    rows = -(-len(picks) // cols)
+    fig = plt.figure(figsize=(4.6 * cols, 4.8 * rows))
+    gs = fig.add_gridspec(3 * rows, cols, height_ratios=[3, 1, 0.55] * rows, hspace=0.35, wspace=0.42)
+    s = store.sweeps
+    bins = np.arange(0, t[-1] + 2, 2.0)
+    for k, (j, i) in enumerate(picks):
+        r, c = divmod(k, cols)
+        a = fig.add_subplot(gs[3 * r, c])
+        u = fig.add_subplot(gs[3 * r + 1, c], sharex=a)
+        row = val[j]["rows"][i]
+        lo, med, hi = np.percentile(sims[k], [10, 50, 90], axis=0)
+        rec = np.where(np.repeat(val[j]["mask"][i], model.patch)[:length], val[j]["volt"][i, :length], np.nan)
+        a.plot(t, rec, color="k", lw=0.7, label="recorded", zorder=3)        # not past the sweep's end
+        a.fill_between(t, lo, hi, color="tab:blue", alpha=0.3, lw=0, label="10-90%")
+        for d, col in zip(range(min(3, draws)), SAMPLE_COLORS):
+            a.plot(t, sims[k, d], color=col, lw=0.6, label="samples" if d == 0 else None)
+        a.plot(t, med, color="tab:blue", lw=1.2, label="median")
+        up = (sims[k][:, 1:] >= -10) & (sims[k][:, :-1] < -10)
+        times = np.nonzero(up)[1] / rate * 1000
         a2 = a.twinx()
-        a2.plot(t, u, color="0.6", lw=0.6)
-        a2.set_ylabel("pA", color="0.5")
+        a2.hist(times, bins=bins, weights=np.full(len(times), 1 / (draws * 2.0)), color="tab:red", alpha=0.35)
+        a2.set_ylim(0, 0.5)
+        a2.set_ylabel("spike rate (/ms)", color="tab:red", fontsize=8)
+        a2.tick_params(labelsize=7)
         a.set_ylabel("mV")
-        a.set_title(f"row {b['rows'][i]}, reference height {b['ref'][i]:.0f} mV", fontsize=9)
-        a.set_ylim(-110, 70)
-    ax[0, 0].legend(loc="upper right", fontsize=8)
-    ax[-1, 0].set_xlabel("ms from the sweep's start")
+        desc = s.at[row, "stimulus_description"]
+        a.set_title(f"{s.at[row, 'dandiset_id']} {s.at[row, 'clamp_mode']} | {desc}\n"
+                    f"cell {s.at[row, 'cell_idx']}, {KINDS[kinds[row]]}", fontsize=8)
+        u.plot(t, val[j]["stim"][i, :length], color="tab:orange", lw=0.8)
+        u.set_ylabel("pA")
+        u.set_xlabel("ms from the sweep's start", fontsize=8)
+        for x in (a, u):
+            x.tick_params(labelsize=7)
+        if k == 0:
+            a.legend(loc="upper left", fontsize=6)
     fig.suptitle(title)
-    fig.tight_layout()
-    fig.savefig(out, dpi=80)
+    fig.savefig(out, dpi=80, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -120,22 +173,27 @@ def plot(hist, out: Path, title: str) -> None:
     if hist.empty:
         return
     tr, va = hist[hist.kind == "train"], hist[hist.kind == "val"]
-    fig, ax = plt.subplots(1, 4, figsize=(20, 4))
+    fig, ax = plt.subplots(1, 5, figsize=(25, 4))
     ax[0].plot(tr.step, tr.loss, lw=0.6, label="train")
+    by_d = sorted(c for c in hist.columns if c.startswith("val_") and c[4:].isdigit())
     if len(va):
         ax[0].plot(va.step, va.val_loss, "o-", label="val (EMA)")
         for col in ("val_spike", "val_quiet", "val_first"):
             ax[1].plot(va.step, va[col], "o-", label=col)
-    ax[0].set_yscale("log")
-    ax[1].set_yscale("log")
-    ax[2].plot(tr.step, tr.grad_norm, lw=0.6)
-    ax[2].set_yscale("log")
-    ax[3].plot(tr.step, tr.lr)
-    for a, t in zip(ax, ("loss (weighted)", "val loss by patch", "grad norm", "lr")):
+        for col in by_d:
+            ax[2].plot(va.step, va[col], "o-", ms=3, label=col[4:])
+    for a in ax[:3]:
+        a.set_yscale("log")
+    ax[3].plot(tr.step, tr.grad_norm, lw=0.6)
+    ax[3].set_yscale("log")
+    ax[4].plot(tr.step, tr.lr)
+    for a, t in zip(ax, ("loss (weighted)", "val loss by patch", "val loss by dandiset", "grad norm", "lr")):
         a.set_title(t)
         a.set_xlabel("step")
     ax[0].legend()
     ax[1].legend()
+    if by_d:
+        ax[2].legend(fontsize=7, ncol=2)
     fig.suptitle(title)
     fig.tight_layout()
     fig.savefig(out, dpi=80)
@@ -228,7 +286,12 @@ def main() -> int:
                   start_frac=cfg["start_frac"], state_weight=cfg["state_weight"])
     t0 = time.time()
     val = fixed_batches(shards, cfg["eval_windows"], cfg["batch_size"], seed=cfg["seed"], split="val", **common)
-    log(f"{len(val) * cfg['batch_size']} val windows in {time.time() - t0:.0f} s")
+    store = ShardStore(shards)
+    kinds = load_stimuli(store)["kind"].to_numpy()
+    groups = [store.sweeps.dandiset_id.to_numpy()[b["rows"]] for b in val]
+    picks = pick_sims(val, store, kinds, cfg.get("sim_sweeps", 8))
+    log(f"{len(val) * cfg['batch_size']} val windows in {time.time() - t0:.0f} s: "
+        + ", ".join(f"{d} {n}" for d, n in zip(*np.unique(np.concatenate(groups), return_counts=True))))
     ds = SweepBatches(shards, batch_size=cfg["batch_size"], seed=[cfg["seed"], step], split="train",
                       clamp_modes=cfg["clamp_modes"], heldout=False, support_length=cfg["support_length"],
                       kind_share=cfg.get("kind_share"), long_start_frac=cfg.get("long_start_frac"), **common)
@@ -269,15 +332,15 @@ def main() -> int:
             run_loss, run_gn, t_log, n_log, run_stats = 0.0, 0.0, time.time(), 0, {}
         if step % cfg["eval_every"] == 0 or step == cfg["max_steps"]:
             with ema.applied(model):
-                v = validate(model, val, dev)
+                v = validate(model, val, dev, groups)
                 if cfg.get("sim_every") and step % cfg["sim_every"] == 0:
-                    draw_sims(model, val, cfg["sim_sweeps"], cfg["sim_ms"],
-                              run_dir / "val" / f"sim_step_{step:06d}.png",
-                              f"{run_dir.name} step {step} (EMA): two simulations from the sweep's start",
-                              ds_rate(shards), dev)
+                    draw_sims(model, val, picks, store, kinds, cfg.get("sim_draws", 8), cfg["sim_ms"],
+                              cfg.get("sim_history_noise", 0.1), run_dir / "val" / f"sim_step_{step:06d}.png",
+                              f"{run_dir.name} step {step} (EMA weights), simulated from the sweep's start", dev)
             torch.cuda.empty_cache()     # left cached, it pushed training into shared memory (2.5x slower)
             hist.add("val", step, **v)
-            log(f"step {step} val: " + ", ".join(f"{k} {x:.4f}" for k, x in v.items()))
+            log(f"step {step} val: " + ", ".join(f"{k} {x:.4f}" for k, x in v.items() if not k[4:].isdigit()))
+            log("  by dandiset: " + ", ".join(f"{k[4:]} {x:.4f}" for k, x in v.items() if k[4:].isdigit()))
             plot(hist.frame(), run_dir / "progress.png", run_dir.name)
             if v["val_loss"] < best:
                 best = v["val_loss"]
@@ -299,10 +362,6 @@ def main() -> int:
     log(f"done at step {step}")
     (run_dir / "DONE").write_text(time.strftime("%c"))
     return 0
-
-
-def ds_rate(shards: Path) -> float:
-    return float(json.loads((shards / "manifest.json").read_text())["rate_hz"])
 
 
 if __name__ == "__main__":

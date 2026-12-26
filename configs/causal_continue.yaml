@@ -40,10 +40,12 @@ gpu_memory_fraction: 0.8         # cap on what training holds (peak use 4.4 of 8
 seed: 0
 log_every: 50
 eval_every: 1000               # val loss of the EMA weights on fixed val windows
-eval_windows: 128
+eval_windows: 256              # also logged by dandiset (val_<id>)
 sim_every: 2000                # simulated val sweeps from their start (val/sim_step_NNNNNN.png); 0: never
-sim_sweeps: 4
-sim_ms: 600
+sim_sweeps: 8                  # fixed for the run, spread over dandisets and stimulus kinds
+sim_draws: 8                   # simulations of each: 10-90% band, median, three drawn
+sim_ms: 1300                   # the whole window (Allen steps start at ~1 s)
+sim_history_noise: 0.1         # as the test kit scores
 save_every_minutes: 10
 snapshot_every: 5000
 

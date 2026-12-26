@@ -11,7 +11,7 @@ import pandas as pd
 from conftest import SPECS, pilot_path, require_pilot
 from patchfm import paths
 from patchfm.data.nwb_index import index_file
-from patchfm.data.preprocess import block_mean, process_file, select_sweeps, stim_family
+from patchfm.data.preprocess import block_mean, hum_cells, line_noise, process_file, select_sweeps, stim_family
 from patchfm.data.qc import flag_sweeps
 
 
@@ -144,3 +144,32 @@ def test_000020_cc_protocol_run_in_vc_mode_excluded(shard_cfg):
     out, excluded, _ = _process_asset("000020", "sub-790588039/sub-790588039_ses-792728796_icephys.nwb", shard_cfg)
     row = excluded[excluded.series_name == "data_00029_AD0"]
     assert row.reason.tolist() == ["vc_command_out_of_range"] and "data_00029_AD0" not in out
+
+def _trace(rate=25000, sec=1.0, hum_mV=0.0, hz=50.0, seed=0):
+    """A subthreshold step response (-70 -> -60 mV, tau 20 ms) with 0.02 mV white noise and optional mains hum."""
+    t = np.arange(int(rate * sec)) / rate
+    v = -70 + 10 * (1 - np.exp(-np.clip(t - 0.1, 0, None) / 0.02)) * (t > 0.1)
+    return v + np.random.default_rng(seed).normal(0, 0.02, t.size) + hum_mV * np.sin(2 * np.pi * hz * t)
+
+
+def test_line_noise_finds_50_and_60_hz_hum():
+    amp, ratio = line_noise(_trace(hum_mV=0.15), 25000)
+    assert amp == pytest.approx(0.15, rel=0.15) and ratio > 30
+    amp, ratio = line_noise(_trace(hum_mV=0.1, hz=60), 25000)
+    assert amp == pytest.approx(0.1, rel=0.15) and ratio > 30
+    amp, ratio = line_noise(_trace(), 25000)           # no hum: the step response is not read as hum
+    assert ratio < 10
+    assert all(math.isnan(x) for x in line_noise(_trace(sec=0.2), 25000))
+
+
+def test_hum_cells_drops_whole_cells_by_their_sweeps_without_spikes():
+    rows = []
+    for cell, hum in (("a", [1, 1, 1, 0]), ("b", [1, 0, 0, 0]), ("c", [1, 0])):
+        for k, h in enumerate(hum):
+            rows.append(dict(cell_uid=cell, clamp_mode="CC", response_max=-50.0, line_ratio=100.0 if h else 3.0,
+                             line_amp_mV=0.2))
+        rows.append(dict(cell_uid=cell, clamp_mode="CC", response_max=30.0, line_ratio=2.0, line_amp_mV=0.0))  # spikes
+    s = pd.DataFrame(rows)
+    sel = dict(line_noise_ratio=30, line_noise_min_mV=0.05, line_noise_cell_frac=0.5)
+    assert list(hum_cells(s, sel)) == ["a"]            # b: 1 of 4; c: half, but only 1 sweep
+    assert len(hum_cells(s, {})) == 0                  # rule off without the config keys
