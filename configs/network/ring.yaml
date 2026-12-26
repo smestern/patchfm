@@ -1,0 +1,18 @@
+# Four excitatory cells in a ring (1 -> 2 -> 3 -> 4 -> 1), each just below threshold. Cell 1 gets a 20 ms kick at
+# 100 ms: does activity travel around the ring, and does it keep going? Replicas sweep the ring's weight.
+model: cs_v3e/final
+seed: 0
+duration_ms: 600
+replicas: 4
+prompt: true
+sim: {steps: 16, solver: heun, history_noise: 0.1}
+nodes:
+  c1: {pick: {dandisets: ["000020"], genotype: Slc17a7}, drive: [{amp_rheo: 0.8}, {start_ms: 100, stop_ms: 120, amp_rheo: 2.0}]}
+  c2: {pick: {dandisets: ["000020"], genotype: Slc17a7}, drive: [{amp_rheo: 0.8}]}
+  c3: {pick: {dandisets: ["000020"], genotype: Slc17a7}, drive: [{amp_rheo: 0.8}]}
+  c4: {pick: {dandisets: ["000020"], genotype: Slc17a7}, drive: [{amp_rheo: 0.8}]}
+connections:
+  - {pre: c1, post: c2, receptor: AMPA, weight_nS: [5, 10, 20, 30], delay_ms: 2.0}
+  - {pre: c2, post: c3, receptor: AMPA, weight_nS: [5, 10, 20, 30], delay_ms: 2.0}
+  - {pre: c3, post: c4, receptor: AMPA, weight_nS: [5, 10, 20, 30], delay_ms: 2.0}
+  - {pre: c4, post: c1, receptor: AMPA, weight_nS: [5, 10, 20, 30], delay_ms: 2.0}

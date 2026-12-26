@@ -132,6 +132,23 @@ def test_simulate_keeps_the_prompt_and_is_causal():
         sim(stim, prompt_mV=volt[:, :P + 1])
 
 
+def test_the_stepper_draws_what_simulate_draws():
+    m = make()
+    stim, volt, sup = data()
+    ref = torch.tensor([20.0, float("nan")])
+    for prompt in (None, volt[:, :2 * P]):
+        a = m.simulate(stim, sup, ref, prompt, steps=4, context=6, generator=torch.Generator().manual_seed(3))
+        st = m.stepper(sup, ref, steps=4, context=6, generator=torch.Generator().manual_seed(3))
+        parts = [] if prompt is None else [st.prime(prompt, stim[:, :2 * P])]
+        k0 = 0 if prompt is None else 2
+        parts += [st.step(stim[:, t * P:(t + 1) * P]) for t in range(k0, stim.shape[1] // P)]
+        torch.testing.assert_close(torch.cat(parts, 1), a, atol=0, rtol=0)
+    with pytest.raises(ValueError):
+        st.prime(volt[:, :P], stim[:, :P])          # after steps
+    with pytest.raises(ValueError):
+        st.step(stim[:, :P + 1])
+
+
 def test_masked_patches_leave_the_loss_alone():
     m = make()
     stim, volt, sup = data()

@@ -567,59 +567,121 @@ class CausalSim(nn.Module):
         a CUDA graph (same result, several times faster). history_noise: noise (model units) on the voltage fed back,
         and the level a history_noise model is told. With a sweep latent, each sweep draws it once from the prior
         (its sd scaled by latent_noise), unless latent [n, latent_dim] gives it."""
-        if solver not in ("euler", "heun"):
-            raise ValueError(f"solver must be euler or heun, got {solver!r}")
-        c, p = self.config, self.patch
+        p = self.patch
         n, length = stim_pA.shape
         t_len = -(-length // p)
         stim = stim_pA.float()
         if t_len * p > length:
             stim = F.pad(stim, (0, t_len * p - length), mode="replicate")
-        su = self._u(stim)
-        g = self.gain(ref_mV.to(stim.device))
         dev = stim.device
-        w = context or c["context"]
-        out = torch.zeros(n, t_len, p, device=dev)
         n_prompt = 0 if prompt_mV is None else prompt_mV.shape[1] // p
-        if prompt_mV is not None:
-            if prompt_mV.shape[1] % p or n_prompt > w or n_prompt > t_len:
-                raise ValueError("the prompt must be a whole number of patches, within the context and the sweep")
-            out[:, :n_prompt] = self._v(self.stretch(prompt_mV.float(), g)).reshape(n, n_prompt, p)
-        caches = [{"W": w} for _ in self.blocks]
-        sigma = torch.full((n,), float(history_noise), device=dev) if history_noise else None
-        firsts = torch.arange(t_len, device=dev) == 0    # made once: one made from Python every patch waits for the GPU
-        bound = self._bound(clip)
+        if prompt_mV is not None and (prompt_mV.shape[1] % p or n_prompt > (context or self.config["context"])
+                                      or n_prompt > t_len):
+            raise ValueError("the prompt must be a whole number of patches, within the context and the sweep")
+        st = self.stepper(support.to(dev), ref_mV.to(dev), steps=steps, solver=solver, clip=clip, noise=noise,
+                          context=context, generator=generator, autocast=autocast, graph=graph,
+                          history_noise=history_noise, latent_noise=latent_noise, latent=latent)
+        out = [st.prime(prompt_mV.to(dev), stim[:, :n_prompt * p])] if n_prompt else []
+        out += [st.step(stim[:, t * p:(t + 1) * p]) for t in range(n_prompt, t_len)]
+        return torch.cat(out, 1)[:, :length]
+
+    def stepper(self, support: torch.Tensor, ref_mV: torch.Tensor, **kw) -> "SimStepper":
+        """A simulation advanced one patch at a time by the caller (SimStepper): for stimuli that are not known
+        ahead, such as synaptic currents computed from what the simulated cells have done so far."""
+        with torch.no_grad():       # also picks the same attention kernels as simulate
+            return SimStepper(self, support, ref_mV, **kw)
+
+
+class SimStepper:
+    """CausalSim.simulate one patch at a time: step(stimulus of the next patch, pA) -> its voltage (mV).
+
+    The stimulus of a patch has to be given before its voltage is drawn (token t gets the stimulus of patch t), so a
+    caller that computes the stimulus from the voltage (a synapse, a dynamic clamp) can use the voltage up to the end of
+    the previous patch. The state is the sliding-window cache of every block, the cell's memory, and the last patch
+    drawn (stretched model units). Arguments as simulate's; rows are independent cells, advanced together."""
+
+    def __init__(self, model: CausalSim, support: torch.Tensor, ref_mV: torch.Tensor, *, steps: int = 16,
+                 solver: str = "heun", clip: float | None = 6.5, noise: float = 1.0, context: int | None = None,
+                 generator: torch.Generator | None = None, autocast: bool = True, graph: bool = True,
+                 history_noise: float = 0.0, latent_noise: float = 1.0, latent: torch.Tensor | None = None):
+        if solver not in ("euler", "heun"):
+            raise ValueError(f"solver must be euler or heun, got {solver!r}")
+        m, c, p = model, model.config, model.patch
+        dev = support.device
+        n = support.shape[0]
+        self.model, self.n, self.device = m, n, dev
+        self.g = m.gain(ref_mV.to(dev))
+        self.w = context or c["context"]
+        self.noise, self.generator = noise, generator
+        self.autocast = autocast and dev.type == "cuda"
+        self.caches = [{"W": self.w} for _ in m.blocks]
+        self.sigma = torch.full((n,), float(history_noise), device=dev) if history_noise else None
+        # made once: a tensor made from Python every patch waits for the GPU
+        self._first, self._later = torch.ones(1, dtype=torch.bool, device=dev), torch.zeros(1, dtype=torch.bool,
+                                                                                             device=dev)
+        bound = m._bound(clip)
         if graph and dev.type == "cuda":
-            draw = self._graphed(n, steps, solver, bound, dev)
+            self.draw = m._graphed(n, steps, solver, bound, dev)
         else:
             def draw(x, ctx):
-                return self._integrate(x, ctx, steps, solver, bound)
-        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=autocast and dev.type == "cuda"):
-            mem, cell = self.support(support.to(dev))
+                return m._integrate(x, ctx, steps, solver, bound)
+            self.draw = draw
+        with self._ac():
+            mem, cell = m.support(support)
             if c["latent_dim"]:
                 if latent is None:
-                    mu, lv = self._prior(cell)
+                    mu, lv = m._prior(cell)
                     eps = torch.randn(mu.shape, device=dev, generator=generator)
                     latent = mu + latent_noise * (0.5 * lv).exp() * eps
-                cell = self._with_latent(cell, latent.to(dev))
-            mem_kv = [b.memory(mem) for b in self.blocks]
+                cell = m._with_latent(cell, latent.to(dev))
+            self.mem_kv = [b.memory(mem) for b in m.blocks]
+        self.cell = cell
+        self.prev = torch.zeros(n, 1, p, device=dev)
+        self.t = 0                                   # patches so far (prompt included)
 
-            def run(x, pos0):
-                for b, kv, cache in zip(self.blocks, mem_kv, caches):
-                    x = b(x, kv, pos0, cache)
-                return self.norm(x)
+    def _ac(self):
+        return torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.autocast)
 
-            if n_prompt:
-                prev = self._shift(out[:, :n_prompt])
-                run(self._tokens(prev, firsts[:n_prompt], su[:, :n_prompt], cell, sigma), 0)
-            for t in range(n_prompt, t_len):
-                prev = out[:, t - 1:t] if t else torch.zeros(n, 1, p, device=dev)
-                h = run(self._tokens(prev, firsts[t:t + 1], su[:, t:t + 1], cell, sigma), t)
-                with torch.autocast(dev.type, enabled=False):
-                    ctx = self.head.context(h[:, 0].float(), prev[:, 0], su[:, t])
-                    x = noise * torch.randn(n, p, device=dev, generator=generator)
-                    out[:, t] = prev[:, 0, -1:] + draw(x, ctx)
-        return self.unstretch(self._mV(out.reshape(n, t_len * p)[:, :length]), g)
+    def _run(self, x: torch.Tensor, pos0: int) -> torch.Tensor:
+        m = self.model
+        for b, kv, cache in zip(m.blocks, self.mem_kv, self.caches):
+            x = b(x, kv, pos0, cache)
+        return m.norm(x)
+
+    @torch.no_grad()
+    def prime(self, prompt_mV: torch.Tensor, prompt_stim_pA: torch.Tensor) -> torch.Tensor:
+        """Feed recorded voltage [n, P] (mV, P a multiple of patch, at most the context) and its stimulus [n, P] (pA)
+        as the start, before any step. Returns the prompt as simulate does (through the stretch and back)."""
+        m, p = self.model, self.model.patch
+        k = prompt_mV.shape[1] // p
+        if self.t:
+            raise ValueError("prime comes before the first step")
+        if prompt_mV.shape[1] % p or not 0 < k <= self.w or prompt_stim_pA.shape != prompt_mV.shape:
+            raise ValueError("the prompt must be a whole number of patches, within the context, with its stimulus")
+        v = m._v(m.stretch(prompt_mV.float().to(self.device), self.g)).reshape(self.n, k, p)
+        su = m._u(prompt_stim_pA.float().to(self.device))
+        with self._ac():
+            first = torch.arange(k, device=self.device) == 0
+            self._run(m._tokens(m._shift(v), first, su, self.cell, self.sigma), 0)
+        self.prev, self.t = v[:, -1:], k
+        return m.unstretch(m._mV(v.reshape(self.n, k * p)), self.g)
+
+    @torch.no_grad()
+    def step(self, stim_pA: torch.Tensor) -> torch.Tensor:
+        """The stimulus of the next patch [n, patch] (pA) -> that patch's voltage [n, patch] (mV)."""
+        m, p, dev = self.model, self.model.patch, self.device
+        if stim_pA.shape != (self.n, p):
+            raise ValueError(f"a step takes a stimulus of shape ({self.n}, {p}), got {tuple(stim_pA.shape)}")
+        su = m._u(stim_pA.float().to(dev))
+        first = self._first if self.t == 0 else self._later
+        with self._ac():
+            h = self._run(m._tokens(self.prev, first, su, self.cell, self.sigma), self.t)
+            with torch.autocast(dev.type, enabled=False):
+                ctx = m.head.context(h[:, 0].float(), self.prev[:, 0], su[:, 0])
+                x = self.noise * torch.randn(self.n, p, device=dev, generator=self.generator)
+                new = self.prev[:, 0, -1:] + self.draw(x, ctx)
+        self.prev, self.t = new[:, None], self.t + 1
+        return m.unstretch(m._mV(new), self.g)
 
 
 def n_params(model: nn.Module) -> int:
