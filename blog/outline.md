@@ -57,14 +57,16 @@ Model presented: cs_v3e (final, 80k steps), the same as the network figures. Num
 - **Arch Fig 4, identity from the other sweeps:**
   - The same stimulus, with each cell's own other sweeps, against its recordings.
   - The stimulus is identical across the four cells and simulations start from nothing, so the other sweeps are the only input that differs: this already is the swap (said in the subtitle, no extra panel).
+- **Arch Fig 5, the model in detail (for ML readers):** support encoder (convolutions, encoder, memory and cell vector, reference height), how token t is built, one transformer block expanded (causal self-attention, cross-attention to the memory, feed-forward, x 8), the flow head inside (condition, adaLN velocity network, 16 Heun steps, asinh-coded change from the anchor), and training against simulating. Could go in an appendix or a collapsible section.
 - Facts to state:
-  - 25M parameters.
+  - 25M parameters (support encoder 2.2M, 8 blocks 18.9M, flow head 3.8M).
   - Trained on a single 8 GB GPU (RTX 4060).
   - Spike height is scaled to a reference height taken from the cell's other sweeps.
 
 ## 5. What it can do
 
 - **Whole sweeps from rest, on held-out cells:** on 72 sweeps of 18 validation cells (the test kit uses validation cells, not the test split; say "validation cells" in captions), step score .81–.83 and spike-count corr .95–.97 (three seeds); cells never seen in training .77.
+  - **Fig E0 (done, `results_whole.png`):** whole steps from rest for all 18 validation cells, one each (the third of its four test currents, by rule), recorded above one simulation, with both draws' spike counts. Shows the misses too: 469 fires through where the cell goes into block, 603 over-fires, 6239's two draws differ (28 and 6 against 10).
 - **Realistic spikes:** spike-height sd 3.6–4.0 mV against 2.3 recorded, the closest of any run; heights jump 1.6 mV between windows, against 7.6 for the chunked model.
 - **One model for every stimulus kind:**
   - steps, ramps, noise, chirps, and steps that switch mid-sweep;
@@ -135,6 +137,8 @@ The lesson: validation loss is not simulation quality. Judge a model by whole sw
 | C chunked vs patch by patch | done: `problem_chunked.png` | `make_problem_figures.py` |
 | D same step, different cells | done: `problem_cells.png` | `make_problem_figures.py` |
 | Arch 1–4 | done: `arch_overview/tokens/flow/support.png` | `make_arch_figures.py` |
+| Arch 5 model in detail | done: `arch_detail.png` | `make_arch_figures.py` |
+| E0 whole steps, 18 cells | done: `results_whole.png` | `make_results_figures.py` |
 | E kinds gallery | done: `results_kinds.png` | `make_results_figures.py` |
 | F spike counts / f–I | done: `results_counts.png` | `make_results_figures.py` |
 | G switch | done: `results_switch.png` | `make_results_figures.py` |

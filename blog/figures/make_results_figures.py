@@ -4,6 +4,7 @@
 
 Needs PATCHFM_SHARDS_ROOT (e.g. F:/shards) to label the gallery's sweeps. Writes next to this script:
   results_kinds.png   (Fig E) one sweep of each stimulus kind, recorded and simulated
+  results_whole.png   whole steps from rest, one per validation cell (the third of its four currents)
   results_switch.png  (Fig G) steps that switch current halfway, and how all 18 test cells' rates follow
 Inputs: the causal test kit's saved runs of cs_v3e at 80k (= cs_v3e/final), history noise 0.1, simulated from nothing
 with the cell's other sweeps as support (F:/runs/causal_pilot/eval):
@@ -258,7 +259,7 @@ def switch():
 # ------------------------------------------------------------------ Fig F: spike counts, recorded vs simulated
 
 def counts():
-    T = [pd.read_pickle(EVAL / f"cs_v3e080000_h10_s{s}_big.pkl")["t"] for s in range(3)]
+    T = [pd.read_pickle(EVAL / f"cs_v3e080000_h10_s{s}_big.pkl")["t"].reset_index(drop=True) for s in range(3)]
     assert all((T[0].index == t.index).all() and (T[0].n == t.n).all() for t in T)
     t = T[0].reset_index(drop=True)
     S = np.array([[c for tt in T for c in tt.sim_n.iloc[j]] for j in range(len(t))], float)   # [72, 6]
@@ -322,10 +323,68 @@ def counts():
     save(fig, "results_counts.png")
 
 
+# ------------------------------------------------------------------ whole steps: one per validation cell
+
+def whole():
+    B = pd.read_pickle(EVAL / "cs_v3e080000_h10_s0_big.pkl")
+    t = B["t"].reset_index(drop=True)
+    J = np.asarray(B["J"])
+    ds_order = ["000008", "000020", "001776"]
+    ds_name = {"000008": "mouse motor cortex", "000020": "mouse visual cortex", "001776": "visual cortical pathways"}
+    picks = []
+    for ds in ds_order:
+        for cell, g in t[t.dandiset_id == ds].groupby("cell_idx", sort=False):
+            j = int(g.sort_values("amp").index[2])          # the cell's third of its four currents: by rule
+            picks.append((ds, cell, j))
+    ncol = 6
+    fig = plt.figure(figsize=(16, 10.5))
+    T = [pd.read_pickle(EVAL / f"cs_v3e080000_h10_s{s}_big.pkl")["t"].reset_index(drop=True) for s in range(3)]
+    sim_all = np.array([[np.mean(tt.sim_n[j]) for tt in T] for j in range(len(t))]).mean(1)
+    r_all = np.corrcoef(t.n, sim_all)[0, 1]
+    title(fig, "Whole sweeps from rest, in cells it never trained on",
+          "Steps simulated from rest by cs_v3e, given only each cell's other sweeps: one sweep for each of the 18 "
+          "validation cells, at the third of its four test currents (chosen by rule, not by eye).\n"
+          "Recorded (black) above one simulation (blue); counts for both simulations of this seed. Over all 72 "
+          f"sweeps and three seeds, simulated and recorded spike counts correlate at r = {r_all:.2f} (Fig F).",
+          y=0.995)
+    top, rh, gap = 0.875, 0.27, 0.025
+    for k, (ds, cell, j) in enumerate(picks):
+        r, c = divmod(k, ncol)
+        x = np.asarray(B["sw"][j], np.float64)
+        sims = [np.asarray(B["sim"][i], np.float64) for i in np.flatnonzero(J == j)]
+        on, off = int(t.on[j]), int(t.off[j])
+        end = min(len(x), off + int(300 * MS))
+        tt = np.arange(end) / MS
+        x0, w = 0.04 + c * 0.157, 0.145
+        y_row = top - r * (rh + gap)
+        a = fig.add_axes([x0, y_row - 0.035, w, 0.03])
+        a.plot(tt, x[:end, 0], color=I_COL, lw=1.0)
+        a.set_xlim(0, tt[-1]), a.axis("off")
+        a.text(0, 1.25, f"cell {cell}, {t.amp[j]:+.0f} pA", transform=a.transAxes, fontsize=8.5, fontweight="bold",
+               va="bottom")
+        n_sim = ", ".join(str(n) for n in t.sim_n[j])
+        a.text(1.0, 1.25, f"{t.n[j]} | {n_sim} spikes", transform=a.transAxes, fontsize=7.5, color=INK2,
+               ha="right", va="bottom")
+        for q, (trace, col) in enumerate([(x[:end, 1], INK), (sims[0][:end], E_COL)]):
+            a = fig.add_axes([x0, y_row - 0.04 - (q + 1) * 0.105, w, 0.1])
+            a.plot(tt, trace, color=col, lw=0.5)
+            a.set_xlim(0, tt[-1])
+            trace_axis(a, (-105, 60))
+            if c == ncol - 1 and q == 1:
+                scalebar(a, 200, 40, -100)
+        if c == 0:
+            fig.text(x0 - 0.012, y_row - 0.04 - 0.105, f"{ds_name[ds]}\n{ds}", rotation=90, ha="right",
+                     va="center", fontsize=9, fontweight="bold", linespacing=1.3)
+    fig.text(0.04, top - 3 * (rh + gap) + 0.02, "Counts: recorded | simulated, two draws. Steps run 600 ms (000008) "
+             "or 1 s; traces end 300 ms after the step.", fontsize=8, color=INK2)
+    save(fig, "results_whole.png")
+
+
 def main():
     gallery()
     switch()
     counts()
+    whole()
 
 
 if __name__ == "__main__":
