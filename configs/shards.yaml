@@ -15,6 +15,12 @@ selection:
   vc_max_abs_command_mV: 200        # larger "commands" are CC protocols run in VC mode
   vc_max_abs_pA: 20000              # Allen MIES VC current saturates at +/-20480 pA
   vc_max_abs_holding_pA: 1000       # median current beyond this = very leaky recording (~0.6% of VC sweeps)
+  # Mains hum (preprocess.hum_cells): a CC/I0 sweep has hum when its 50 or 60 Hz peak is line_noise_ratio times the
+  # 30-400 Hz background and at least line_noise_min_mV; a cell goes whole when that holds for this share of its sweeps
+  # without spikes (spikes hide it). 001281 (50 Hz): ~20% of sweeps, 0.05-0.65 mV. Existing parts: scripts/drop_line_noise.py
+  line_noise_ratio: 30
+  line_noise_min_mV: 0.05
+  line_noise_cell_frac: 0.5
 
 split:
   val_frac: 0.05            # by subject: all cells of an animal share a split

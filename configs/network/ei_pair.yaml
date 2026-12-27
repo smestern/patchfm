@@ -1,0 +1,18 @@
+# E -> I (AMPA) and I -> E (GABA_A): feedback inhibition. E gets a step; I (a fast-spiking Pvalb cell) sits below
+# threshold. Replicas 0-1 cut I -> E (control), 2-3 keep it: E should fire less when I inhibits it.
+model: cs_v3e/final
+seed: 0
+duration_ms: 1000
+replicas: 4
+prompt: true
+sim: {steps: 16, solver: heun, history_noise: 0.1}
+nodes:
+  E:
+    pick: {dandisets: ["000020"], genotype: Slc17a7}
+    drive: [{start_ms: 100, stop_ms: 900, amp_rheo: 2.5}]
+  I:
+    pick: {dandisets: ["000020"], genotype: Pvalb, max_width_ms: 0.5, min_rate_hz: 60}
+    drive: [{amp_rheo: 0.85}]
+connections:
+  - {pre: E, post: I, receptor: AMPA, weight_nS: 10, delay_ms: 1.5}
+  - {pre: I, post: E, receptor: GABA_A, weight_nS: [0, 0, 15, 15], delay_ms: 1.5}

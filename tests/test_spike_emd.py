@@ -112,6 +112,26 @@ def test_soft_spikes_count_spikes_not_ripple(spiking):
     assert (at_reset.grad == 0).all()
 
 
+def test_hard_spikes_count_whole_with_the_soft_gradient(spiking):
+    """hard=True: whole spikes forward (an excursion is 1 once its soft peak passes 0.5, else 0), the soft
+    operator's gradient backward. A half-height bump, which soft counting scores as a fraction of a spike, is 0."""
+    store, v = spiking
+    pk = dvdt_spikes(v[1:], store.rate_hz)[1]
+    x, v0 = torch.tensor(v[1:])[None], torch.tensor(v[:1])
+    h = soft_spikes(x, v0, 0.0, 5.0, 20.0, hard=True)
+    assert set(h.unique().tolist()) <= {0.0, 1.0} and h.sum().item() == pk.size
+    # the same spikes squashed to half height (peaks near theta): soft counts a fraction each, hard counts none
+    rest = float(np.median(v))
+    half = torch.tensor(rest + (v - rest) * (0.0 - rest) / (v.max() - rest) * 0.95, dtype=torch.float32)[None]
+    soft_n = soft_spikes(half[:, 1:], half[:, 0], 0.0, 5.0, 20.0).sum().item()
+    assert 0.1 * pk.size < soft_n < 0.9 * pk.size
+    path = half.clone().requires_grad_(True)
+    hh = soft_spikes(path[:, 1:], path[:, 0], 0.0, 5.0, 20.0, hard=True)
+    assert hh.sum().item() == 0.0
+    hh.sum().backward()                                                  # the gradient still raises the bumps
+    assert (path.grad > 0).any() and path.grad.sum() > 0
+
+
 def test_spikes_on_a_plateau_count_once(pilot_shards):
     """The limit of the reset level: a train whose troughs stay above theta - rearm (000008 at high currents) is
     one excursion, so one spike. The loss sees recording and forecast alike, so it only stops scoring those."""
@@ -150,6 +170,19 @@ def test_loss_is_zero_on_the_recording_and_moves_spikes(spiking):
     assert c.item() == pytest.approx(se.spikes(true, v0).sum().item(), rel=1e-3)
     se.loss(e, c).backward()
     assert torch.isfinite(flat.grad).all()
+    # counted whole: still 0 on the recording, and still moves a late train toward it
+    sh = SpikeEMD(weight=1.0, theta_mV=0.0, width_mV=5.0, dt_ms=1 / ms, hard=True)
+    assert sh.terms(true, true, v0)[0].item() == 0.0
+    path = late.clone().requires_grad_(True)
+    first = sh.loss(*sh.terms(path, true, v0)).item()
+    assert first == pytest.approx(n_spikes, rel=0.15)
+    opt = torch.optim.Adam([path], lr=0.01)
+    for _ in range(300):
+        loss = sh.loss(*sh.terms(path, true, v0))
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    assert sh.loss(*sh.terms(path.detach(), true, v0)).item() < first
 
 
 # ------------------------------------------------------------------ in the model's loss (chronos-2-small)

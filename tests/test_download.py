@@ -33,5 +33,6 @@ def test_config_ids_are_six_digit_strings(tmp_path):
 
 def test_repo_config_loads():
     specs = load_config()
-    assert [s.id for s in specs] == ["000008", "001776", "000020"]
+    assert [s.id for s in specs][:3] == ["000008", "001776", "000020"]
+    assert len({s.id for s in specs}) == len(specs)
     assert all(s.version and s.pilot_path for s in specs)

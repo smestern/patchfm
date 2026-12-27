@@ -88,3 +88,19 @@ def test_manifest(pilot_shards):
     assert m["n_sweeps"] == len(store) and m["hours"] == pytest.approx(store.sweeps.duration_s.sum() / 3600)
     if "train" in set(store.sweeps.split):
         assert "CC" in m["norm_stats"]
+
+
+def test_clamp_modes_per_dandiset(pilot_index, shard_cfg, tmp_path):
+    """A dandiset's clamp_modes narrows the build to those modes; the rest are excluded, not dropped silently."""
+    from dataclasses import replace
+
+    from patchfm.data.shards import build_dandiset
+    sweeps, files = pilot_index
+    did = next((d for d in sorted(set(sweeps.dandiset_id)) if (sweeps[sweeps.dandiset_id == d].clamp_mode == "VC").any()), None)
+    if did is None:
+        pytest.skip("no pilot file with VC sweeps")
+    build_dandiset(replace(SPECS[did], clamp_modes=["CC", "I0"]), sweeps, files, shard_cfg, tmp_path, workers=1, progress=False)
+    kept = pd.read_parquet(tmp_path / "parts" / did / "sweeps.parquet")
+    excl = pd.read_parquet(tmp_path / "parts" / did / "excluded.parquet")
+    assert len(kept) and set(kept.clamp_mode) <= {"CC", "I0"}
+    assert (excl.clamp_mode == "VC").sum() > 0

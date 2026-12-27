@@ -23,6 +23,7 @@ import numpy as np
 
 from patchfm import paths
 from patchfm.data.shards import ShardStore
+from patchfm.data.stimuli import load_stimuli
 from patchfm.model.calibration import load_calibration
 from patchfm.model.chronos2 import load_model, quantile_levels
 from patchfm.model.evaluate import evaluate, headline, plot_examples, summarize
@@ -49,11 +50,24 @@ def main() -> int:
     p.add_argument("--batch", type=int, default=16)
     p.add_argument("--spike-threshold", type=float, default=-20.0, help="mV")
     p.add_argument("--no-calibration", action="store_true", help="ignore the checkpoint's calibration.json")
+    p.add_argument("--flow-lowpass-khz", type=float, help="low-pass a flow head's samples at this many kHz; 0: none "
+                   "(default: the checkpoint's)")
+    p.add_argument("--flow-t-min", type=float, help="a flow head's t_min: before it, sample from the end point "
+                   "predicted there (default: the checkpoint's)")
+    p.add_argument("--flow-grid-power", type=float, help="a flow head's sampling times: (i / steps)^this "
+                   "(default: the checkpoint's)")
     p.add_argument("--out", help="output dir (default: $PATCHFM_RUNS_ROOT/eval/<model>_<norm>_C<C>_H<H>_<split>)")
     args = p.parse_args()
 
     shards = Path(args.shards) if Path(args.shards).is_dir() else paths.shards_root() / args.shards
     model, meta = load_model(args.model, args.norm)
+    flow = {"lowpass_khz": args.flow_lowpass_khz, "t_min": args.flow_t_min, "grid_power": args.flow_grid_power}
+    flow = {k: v for k, v in flow.items() if v is not None}
+    if flow:
+        if getattr(getattr(model, "sample_head", None), "kind", None) != "flow":
+            p.error("--flow-lowpass-khz, --flow-t-min and --flow-grid-power need a checkpoint with a flow head")
+        for k, v in flow.items():
+            setattr(model.sample_head, k, (v or None) if k == "lowpass_khz" else v)
     # A fine-tuned checkpoint carries the norm stats it was trained with; a later rebuild may differ.
     store = ShardStore(shards, meta.get("norm_stats") if meta["norm"] in PRENORMALIZED else None)
     cal = None if args.no_calibration or not Path(args.model).is_dir() else load_calibration(Path(args.model),
@@ -68,7 +82,9 @@ def main() -> int:
                            heldout=heldout, seed=args.seed)
     support = None
     if meta.get("support_sweeps"):   # windows from other sweeps of each window's cell, as in training
-        support = SupportSampler(store, args.context + args.horizon, split=split, clamp_modes=args.clamp_modes).sample(
+        support = SupportSampler(store, args.context + args.horizon, split=split, clamp_modes=args.clamp_modes,
+                                 stimuli=load_stimuli(store) if meta.get("support_pick", "varied") != "varied" else None,
+                                 near=meta.get("support_pick") == "near").sample(
             np.random.default_rng([args.seed, SUPPORT_SEED]), rows, meta["support_sweeps"],
             meta.get("support_candidates", 8))
     print(f"{len(rows)} {args.split} windows loaded in {time.time() - t0:.0f} s; evaluating {args.model} "

@@ -53,24 +53,47 @@ def lr_factor(cfg: dict):
     return f
 
 
-def param_groups(model, weight_decay: float, lr: float | None = None, embedder_lr_mult: float = 1.0) -> list[dict]:
+def param_groups(model, weight_decay: float, lr: float | None = None, embedder_lr_mult: float = 1.0,
+                 sample_lr: float | None = None, reader_lr: float | None = None) -> list[dict]:
     """No weight decay on norms, biases and token embeddings. A cell embedder and a spike head (trained from
-    scratch, unlike the pretrained backbone) get their own groups at lr * embedder_lr_mult."""
+    scratch, unlike the pretrained backbone) get their own groups at lr * embedder_lr_mult; a sample head its own
+    at sample_lr (default the same), so a head learning from zero can run faster than a backbone kept near its
+    fine-tuned weights, and a cell reader its own at reader_lr (default sample_lr's)."""
     groups = {}
     for name, p in model.named_parameters():
         if p.requires_grad:
-            new = name.startswith(("cell_embedder.", "spike_head."))
-            groups.setdefault((new, p.ndim >= 2 and not name.startswith("shared")), []).append(p)
-    out = []   # backbone decay / no decay first, in that order, so saved optimizer states still line up
-    for new, decays in ((False, True), (False, False), (True, True), (True, False)):
-        params = groups.get((new, decays))
+            kind = (3 if name.startswith("cell_reader.") else 2 if name.startswith("sample_head.")
+                    else int(name.startswith(("cell_embedder.", "spike_head."))))
+            groups.setdefault((kind, p.ndim >= 2 and not name.startswith("shared")), []).append(p)
+    out = []   # backbone decay / no decay first, then the heads, so saved optimizer states still line up
+    for kind, decays in ((0, True), (0, False), (1, True), (1, False), (2, True), (2, False), (3, True), (3, False)):
+        params = groups.get((kind, decays))
         if not params:
             continue
         g = {"params": params, "weight_decay": weight_decay if decays else 0.0}
-        if new and lr is not None:
+        if kind and lr is not None:
             g["lr"] = lr * embedder_lr_mult
+        if kind >= 2 and sample_lr is not None:
+            g["lr"] = sample_lr
+        if kind == 3 and reader_lr is not None:
+            g["lr"] = reader_lr
         out.append(g)
     return out
+
+
+def freeze_backbone(model) -> None:
+    """Train the sample head alone, or, with a cell reader, everything after the encoder (reader, quantile head, spike and
+    sample heads), whose input the reader changes. Nothing else gets gradients, and the model goes into eval mode, so the
+    heads learn from the tokens and medians they will see when sampling. With lr 0 instead (c2_flow_v3), the backbone's gradients were
+    still computed and its dropout (0.1) stayed on. The caller must not call model.train() afterwards."""
+    if not hasattr(model, "sample_head"):
+        raise ValueError("freeze_backbone needs a model with a sample head")
+    train = ("sample_head.",)
+    if hasattr(model, "cell_reader"):
+        train += ("cell_reader.", "output_patch_embedding.", "spike_head.")
+    for name, p in model.named_parameters():
+        p.requires_grad_(name.startswith(train))
+    model.eval()
 
 
 class EMA:
@@ -120,12 +143,12 @@ class EMA:
 
     def load_state_dict(self, st: dict) -> None:
         """Loads the averaged weights; the decay stays this EMA's (the config's)."""
-        if list(st["shadow"]) != self.names:
+        if set(st["shadow"]) != set(self.names):
             raise ValueError("saved EMA weights don't match the model's parameters")
         self.updates = st.get("updates", 0)
-        with torch.no_grad():
-            for s, v in zip(self.shadow, st["shadow"].values()):
-                s.copy_(v)
+        with torch.no_grad():   # by name: a part attached to a loaded model comes last, but not once it is loaded itself
+            for s, n in zip(self.shadow, self.names):
+                s.copy_(st["shadow"][n])
 
 
 # ---------------------------------------------------------------- checkpoints
@@ -314,12 +337,14 @@ def plot_progress(hist: pd.DataFrame, out: Path, title: str, grad_clip: float | 
     a = ax[0, 1]
     line(a, va, "cc_crps", color="C0", marker="o", ms=3, label="model")
     line(a, va, "raw_cc_crps", color="C0", ls=":", lw=0.8, label="raw weights (no EMA)")
+    line(a, va, "cc_s_crps", color="C2", marker="^", ms=3, label="sample head (8 samples)")
     line(a, va, "cc_pers_crps", color="0.5", ls="--", label="persistence")
     a.set_yscale("log")
     a.set_title("val CRPS, CC/I0 (mV)")
     a = ax[0, 2]
     line(a, va, "cc_rmse_median", color="C0", marker="o", ms=3, label="median, all")
     line(a, va, "cc_rmse_subthreshold", color="C2", marker="o", ms=3, label="median, spikes masked")
+    line(a, va, "cc_s_rmse_subthreshold", color="C2", ls="--", marker="^", ms=3, label="one sample, spikes masked")
     a.set_title("val RMSE (mV)")
     a = ax[0, 3]
     if "grad_norm" in tr:
@@ -334,6 +359,8 @@ def plot_progress(hist: pd.DataFrame, out: Path, title: str, grad_clip: float | 
     line(a, va, "cc_rate_vr", color="C3", marker="D", ms=3, label="spike head: van Rossum / no-spike")
     line(a, va, "cc_emd", color="C4", marker="^", ms=3, label="earth mover's / no-spike (timing only)")
     line(a, va, "cc_rate_kemd", color="C5", marker="v", ms=3, label="spike head: earth mover's (counts kept) / no-spike")
+    line(a, va, "cc_s_gamma", color="C0", ls="--", marker="^", ms=3, label="one sample: coincidence factor")
+    line(a, va, "cc_s_vr", color="C2", ls="--", marker="^", ms=3, label="one sample: van Rossum / no-spike")
     a.set_ylim(-0.1, 1.2)
     a.set_title("val spike timing, whole horizon (median)")
     if "cc_spike_count_err" in va:
@@ -347,6 +374,8 @@ def plot_progress(hist: pd.DataFrame, out: Path, title: str, grad_clip: float | 
     line(a, va, "cc_emd_early", color="C4", marker="^", ms=3, label="earth mover's / no-spike (timing only)")
     line(a, va, "cc_rate_kemd_early", color="C5", marker="v", ms=3,
          label="spike head: earth mover's (counts kept) / no-spike")
+    line(a, va, "cc_s_gamma_early", color="C0", ls="--", marker="^", ms=3, label="one sample: coincidence factor")
+    line(a, va, "cc_s_vr_early", color="C2", ls="--", marker="^", ms=3, label="one sample: van Rossum / no-spike")
     a.set_ylim(-0.1, 1.2)
     a.set_title("val spikes, first 20 ms (median)")
     if "cc_peak_err_early" in va and va.cc_peak_err_early.notna().any():

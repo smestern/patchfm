@@ -1,0 +1,35 @@
+# A random balanced E/I network of recorded mouse cells: 80% excitatory (regular-spiking cells of excitatory Cre
+# lines in 000020 and wild-type cells in 000008), 20% fast-spiking Pvalb interneurons. Each recorded cell stands
+# behind 10 nodes; every node is its own simulation. Connections are random with probability 0.1; weights are peak
+# conductances (nS, lognormal), delays uniform in [1.5, 3] ms. Every cell gets a fraction of its rheobase as a steady
+# drive (0.8 x rheobase), plus independent Poisson excitation (2 kHz of 0.5 nS events). This lands in an
+# asynchronous irregular state: I ~25 Hz, E sparse (~2 Hz, most nodes silent), synaptic current balanced around 0.
+model: cs_v3e/final
+seed: 0
+duration_ms: 1000
+warmup_ms: 100             # left out of the summary statistics
+context: 512               # simulator window in patches (1.28 ms each); trained on 1024, 256 loses accuracy
+sim: {steps: 16, solver: heun, history_noise: 0.1}
+v_drive_max_mV: -40        # cap on the voltage in the synaptic driving force (the patch before may end on a spike)
+populations:
+  E:
+    n: 640
+    cells: 64
+    pick:
+      dandisets: ["000020", "000008"]
+      genotype: [Slc17a7, Tlx3, Ctgf, Cux2, Rorb, Scnn1a, Nr5a1, Rbp4, Ntsr1, "wt/wt"]
+      min_width_ms: 0.6
+      max_rate_hz: 80
+    drive: {amp_rheo: 0.8}
+    background: [{receptor: AMPA, rate_hz: 20, n_inputs: 100, weight_nS: 0.5}]
+  I:
+    n: 160
+    cells: 16
+    pick: {dandisets: ["000020", "000008"], genotype: Pvalb, max_width_ms: 0.5, min_rate_hz: 60}
+    drive: {amp_rheo: 0.8}
+    background: [{receptor: AMPA, rate_hz: 20, n_inputs: 100, weight_nS: 0.5}]
+connections:
+  - {pre: E, post: E, p: 0.1, receptor: AMPA, weight_nS: 1.0, weight_cv: 0.5, delay_ms: [1.5, 3.0]}
+  - {pre: E, post: I, p: 0.1, receptor: AMPA, weight_nS: 2.0, weight_cv: 0.5, delay_ms: [1.5, 3.0]}
+  - {pre: I, post: E, p: 0.1, receptor: GABA_A, weight_nS: 2.0, weight_cv: 0.5, delay_ms: [1.5, 3.0]}
+  - {pre: I, post: I, p: 0.1, receptor: GABA_A, weight_nS: 2.0, weight_cv: 0.5, delay_ms: [1.5, 3.0]}

@@ -1,5 +1,5 @@
 # Fine-tune Chronos-2 as a stim->response model (scripts/train.py). Output: $PATCHFM_RUNS_ROOT/<run_name>/
-run_name: c2_ft_v6
+run_name: c2_ft_v7
 shards: v1_25k_f16
 model: amazon/chronos-2        # autogluon/chronos-2-small (28M) for smoke runs and A/Bs
 norm: fixed                    # fixed: manifest train stats per clamp mode | anchored: fixed, response relative to its last context value | instance: Chronos-2's per-row scaling
@@ -14,15 +14,48 @@ spike_emd_weight: 0.0          # > 0: earth mover's distance (spike-ms, counts k
 spike_emd_theta_mV: 0.0        # a soft spike: an excursion from below theta - rearm, counted from theta - rearm / 2 up (sigmoid centred on theta)
 spike_emd_width_mV: 5.0        # sigmoid width: wider reaches lower bumps, narrower is crisper
 spike_emd_rearm_mV: 20.0       # traces must fall this far below theta between spikes (000008 trains on a plateau above -20 mV count once)
+spike_emd_hard: false          # true: spikes counted whole (an excursion is 1 once its soft peak passes 0.5), soft gradient (straight-through); stops fractional-spike hedging
+sample_head: false             # true: a sample head draws trajectories around the median, trained with the energy score (patchfm.model.sample_head)
+sample_kind: energy            # energy: noise in, energy score (sample_head.SampleHead); flow: flow matching (FlowHead)
+sample_n: 8                    # samples per window, in training (energy) and evaluation
+flow_transform: arcsinh        # flow: the residual r from the median is learnt as asinh(r / flow_scale); linear: r / flow_scale; arcsinh_linear: asinh(r / flow_scale) + r / flow_linear_scale, which keeps errors at spike peaks to a few mV
+flow_linear_scale: 1.0         # flow, arcsinh_linear: model units (18.5 mV for CC)
+flow_scale: 0.02               # flow: model units (0.37 mV for CC); c2_ft_v7's residual: |median| 0.015, sd 0.039 without spikes, 0.37 with
+flow_draws: 4                  # flow: noise draws per window per step in training
+flow_steps: 32                 # flow: integration steps per sample
+flow_solver: euler             # flow: euler or heun (2nd order, ~2x the head passes; on c2_flow_v1 step 5000 heun: CRPS 1.500 vs 1.514, spike coincidence 0.07 vs 0.13)
+flow_clip: 6.5                 # flow: bound on the sampled residual (model units; 6.5 ~ 120 mV for CC, the largest in the data); null: none. c2_flow_v1 (step 5000) sampled spikes to +400 mV without it: early peak error -127 -> -22 mV, CRPS and spike timing unchanged
+flow_t_min: 0.0                # flow: sampling before this t uses the end point predicted there. For a head trained with flow_grid_share 0, which never learns the start, but better with it as well (c2_flow_v5: spikes of the right height instead of 5 mV short): c2_flow_v4 step 30000, 0.05 with flow_grid_power 2: quiet windows with a false spike 12% -> 5%, windows whose spikes are all missed 6% -> 9%, stray spikes at rest in self-fed whole sweeps 10.9 -> 0.45 per s
+flow_grid_power: 1.0           # flow: sampling times (i / flow_steps)^this; 2 puts 8 of 32 steps before t = 0.05, where a trace's slow shape and its spikes are decided, instead of 2
+flow_grid_share: 0.0           # flow: share of the training draws at times spread like the sampler's, the rest logit-normal (0.2% of them before t = 0.05)
+flow_lowpass_khz: null         # flow: zero-phase low-pass on the samples (kHz), against jagged spikes; null: none. On c2_flow_v3 step 20000, 3.0: well-formed spikes 1% -> 67% (recorded 91%), peaks 3.5 mV lower
+sample_weight: 1.0             # x the energy score of the voltage samples (model units)
+sample_diff_lags: [1, 8, 64]   # the energy score of the samples' differences at these lags too: without it they turned into white noise (c2_smp_v1)
+sample_diff_weight: 1.0        # x the sum over those lags
+sample_spike_weight: 0.0       # > 0: x the energy score of their soft spike trains after van Rossum's filter (spike_emd_theta/width/rearm, spike_tau_ms)
+freeze_backbone: false         # true: only the sample head trains (with a cell reader: all that comes after the encoder), on a frozen backbone without dropout (faster than lr 0, which still computes its gradients)
+sample_detach: false           # true: the energy score trains the head only, not the backbone
+sample_local_noise: false      # true: noise per patch as well as per sample (made jagged blips in c2_smp_smoke)
+sample_width: 256              # the head's transformer width, layers and noise size (fixed once the head exists)
+sample_layers: 3
+sample_noise_dim: 32
+sample_grad_clip: 1.0          # the head's gradient is clipped on its own
+sample_lr: null                # the head's peak LR (warmup and cosine as the rest); null: lr x embedder_lr_mult. Kept from the checkpoint on resume
 support_sweeps: 4              # windows from other sweeps of the same cell, for cell context (0 = off)
 support_mode: embed            # embed: through a small cell embedder (cheap) | rows: as extra Chronos-2 rows (~2x compute per support)
 support_candidates: 4          # each support window is the most stimulus-varied of this many draws
+support_pick: varied           # varied: windows drawn at random, the most stimulus-varied kept | spread: steps over the cell's range of currents and one window of each other kind of stimulus, so its firing pattern shows | near: like spread, but up to half of the windows from the sweeps nearest to the target's stimulus (both need stimuli.parquet: scripts/build_stimuli.py)
+rest_frac: 0.0                 # share of each batch that starts from rest just before a stimulus (steps, pulses, ramps, noise, chirps; else ~1% go from rest into a spiking step, none in 000008); needs stimuli.parquet
+cell_reader: false             # true: the forecast tokens also look up the support windows by cross-attention (patchfm.model.cell_embedder.CellReader); support_mode embed only
+reader_width: 256              # its transformer width and layers (fixed once it exists)
+reader_layers: 2
+reader_lr: null                # its peak LR; null: sample_lr's
 embedder_lr_mult: 50           # the embedder trains from scratch: lr x this (5e-4 here; the chronos-2-small A/Bs used 1e-3)
 context_len: 4096              # 164 ms at 25 kHz (pretrained max 8192)
 horizon: 4096                  # response to the next 164 ms of stimulus, in one pass (pretrained max 1024)
 
-batch_size: 16                 # windows per micro-batch; 32 x 8192 samples needs ~28 GiB with chronos-2
-grad_accum: 2                  # effective batch 32 windows
+batch_size: 2                 # windows per micro-batch; 32 x 8192 samples needs ~28 GiB with chronos-2
+grad_accum: 16                  # effective batch 32 windows
 lr: 1.0e-5                     # peak; 5e-5 diverged with the linear loss (c2_ft_v2); Chronos-2's fit() default for full fine-tuning is 1e-6
 min_lr_frac: 0.1               # cosine decay to lr * min_lr_frac
 warmup_steps: 1000             # from amazon/chronos-2; ~200 when continuing from a fine-tuned checkpoint
@@ -35,8 +68,8 @@ eval_raw: true                 # with EMA, also log val loss + CRPS of the raw w
 workers: 6
 seed: 0
 log_every: 50
-eval_every: 500                # val forecasts (val/latest.png) + progress.png; ~8 min apart with chronos-2
+eval_every: 50               # val forecasts (val/latest.png) + progress.png; ~8 min apart with chronos-2
 eval_windows: 1024             # fixed val set (patchfm.model.windows.eval_windows with eval_seed)
 eval_seed: 0
 save_every_minutes: 10         # last/ (model + optimizer); a crash or power cut loses at most this much
-snapshot_every: 10000          # model-only copies kept in snapshots/
+snapshot_every: 1000          # model-only copies kept in snapshots/

@@ -42,13 +42,15 @@ from torch.utils.tensorboard import SummaryWriter
 
 from patchfm import paths
 from patchfm.data.shards import ShardStore, _git_commit
-from patchfm.model.cell_embedder import attach_cell_embedder
+from patchfm.data.stimuli import load_stimuli
+from patchfm.model.cell_embedder import attach_cell_embedder, attach_cell_reader
 from patchfm.model.spike_emd import SpikeEMD
+from patchfm.model.sample_head import attach_sample_head
 from patchfm.model.spike_head import attach_spike_head
 from patchfm.model.chronos2 import META_FILE, forward, load_model, save_model, to_device
 from patchfm.model.evaluate import evaluate, headline, plot_examples
-from patchfm.model.training import (EMA, History, Stopper, deadline, find_last, load_train_state, load_yaml,
-                                    lr_factor, param_groups, plot_progress, save_last, shard_changes)
+from patchfm.model.training import (EMA, History, Stopper, deadline, find_last, freeze_backbone, load_train_state,
+                                    load_yaml, lr_factor, param_groups, plot_progress, save_last, shard_changes)
 from patchfm.model.windows import (PRENORMALIZED, SUPPORT_SEED, SupportSampler, WindowBatches, eval_windows,
                                    load_eval_set, load_eval_support, range_stats, save_eval_set)
 
@@ -115,21 +117,63 @@ def main() -> int:
                 clamp_modes=cfg["clamp_modes"], loss_space=loss_space, ema_decay=cfg.get("ema_decay", 0),
                 support_sweeps=cfg.get("support_sweeps", 0), support_mode=cfg.get("support_mode", "rows"),
                 support_candidates=cfg.get("support_candidates", 8), spike_frac=cfg.get("spike_frac", 0.0),
+                support_pick=cfg.get("support_pick", "varied"), rest_frac=cfg.get("rest_frac", 0.0),
                 spike_weight=cfg.get("spike_weight", 0.0), spike_tau_ms=cfg.get("spike_tau_ms", 5.0),
                 spike_loss=cfg.get("spike_loss", "vr"),
                 spike_emd=SpikeEMD(weight=cfg.get("spike_emd_weight", 0.0), theta_mV=cfg.get("spike_emd_theta_mV", 0.0),
                                    width_mV=cfg.get("spike_emd_width_mV", 5.0),
-                                   rearm_mV=cfg.get("spike_emd_rearm_mV", 20.0), dt_ms=1e3 / store.rate_hz).to_dict(),
+                                   rearm_mV=cfg.get("spike_emd_rearm_mV", 20.0), dt_ms=1e3 / store.rate_hz,
+                                   hard=cfg.get("spike_emd_hard", False)).to_dict(),
                 run=str(run_dir))
     spike_emd = SpikeEMD(**meta["spike_emd"])
     if meta["support_sweeps"] and meta["support_mode"] == "embed" and not hasattr(model, "cell_embedder"):
         attach_cell_embedder(model)   # a checkpoint that has one brings it along (load_model)
+    if cfg.get("cell_reader") and not hasattr(model, "cell_reader"):
+        if not (meta["support_sweeps"] and meta["support_mode"] == "embed"):
+            p.error("cell_reader needs support_sweeps > 0 and support_mode: embed")
+        attach_cell_reader(model, width=cfg.get("reader_width", 256), layers=cfg.get("reader_layers", 2))
     if meta["spike_weight"] and not hasattr(model, "spike_head"):
         attach_spike_head(model, store.rate_hz, tau_ms=meta["spike_tau_ms"], loss_kind=meta["spike_loss"])
     if hasattr(model, "spike_head"):
         model.spike_head.loss_weight, model.spike_head.loss_kind = meta["spike_weight"], meta["spike_loss"]
-    model.train()
-    opt = torch.optim.AdamW(param_groups(model, cfg["weight_decay"], cfg["lr"], cfg.get("embedder_lr_mult", 1.0)),
+    if cfg.get("sample_head") and not hasattr(model, "sample_head"):
+        common = dict(n_samples=cfg.get("sample_n", 8), width=cfg.get("sample_width", 256),
+                      layers=cfg.get("sample_layers", 3))
+        if cfg.get("sample_kind", "energy") == "flow":
+            attach_sample_head(model, store.rate_hz, kind="flow", scale=cfg.get("flow_scale", 0.02),
+                               transform=cfg.get("flow_transform", "arcsinh"),
+                               linear_scale=cfg.get("flow_linear_scale", 1.0), **common)
+        else:
+            attach_sample_head(model, store.rate_hz, kind="energy", noise_dim=cfg.get("sample_noise_dim", 32),
+                               local_noise=cfg.get("sample_local_noise", False),
+                               tau_ms=cfg.get("spike_tau_ms", 5.0), theta_mV=spike_emd.theta_mV,
+                               width_mV=spike_emd.width_mV, rearm_mV=spike_emd.rearm_mV, **common)
+    if hasattr(model, "sample_head"):   # weights and sample count follow the config, also on resume
+        sh = model.sample_head
+        sh.weight = cfg.get("sample_weight", 1.0)
+        sh.n_samples, sh.detach_tokens = cfg.get("sample_n", sh.n_samples), cfg.get("sample_detach", False)
+        if sh.kind == "flow":
+            sh.steps, sh.draws = cfg.get("flow_steps", sh.steps), cfg.get("flow_draws", sh.draws)
+            sh.solver, sh.clip = cfg.get("flow_solver", sh.solver), cfg.get("flow_clip", sh.clip)
+            sh.lowpass_khz = cfg.get("flow_lowpass_khz", sh.lowpass_khz)
+            sh.t_min, sh.grid_power = cfg.get("flow_t_min", sh.t_min), cfg.get("flow_grid_power", sh.grid_power)
+            sh.grid_share = cfg.get("flow_grid_share", sh.grid_share)
+            label = sh.transform_label()
+            sh.set_transform(cfg.get("flow_transform", sh.transform), cfg.get("flow_scale", sh.scale),
+                             cfg.get("flow_linear_scale", sh.linear_scale))
+            if sh.transform_label() != label:
+                log(f"WARNING: the loaded flow head was trained on {label}; the config's scale is {sh.transform_label()}, "
+                    "which it has to learn again")
+        else:
+            sh.spike_weight = cfg.get("sample_spike_weight", 0.0)
+            sh.diff_lags = tuple(int(k) for k in cfg.get("sample_diff_lags", ()) or ())
+            sh.diff_weight = cfg.get("sample_diff_weight", 0.0)
+    if cfg.get("freeze_backbone"):
+        freeze_backbone(model)
+    else:
+        model.train()
+    opt = torch.optim.AdamW(param_groups(model, cfg["weight_decay"], cfg["lr"], cfg.get("embedder_lr_mult", 1.0),
+                                         cfg.get("sample_lr"), cfg.get("reader_lr")),
                             lr=cfg["lr"], fused=True)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_factor(cfg))
     ema = EMA(model, cfg["ema_decay"]) if cfg.get("ema_decay") else None
@@ -171,7 +215,10 @@ def main() -> int:
         log(f"EMA of the weights (decay {ema.decay}) starts here, from the step-{step} weights")
     k_support, support_mode, n_cand = meta["support_sweeps"], meta["support_mode"], cfg.get("support_candidates", 8)
     if meta["spike_frac"]:
-        log(f"{meta['spike_frac']:.0%} of each batch is drawn among windows with a spike in the horizon")
+        log(f"{meta['spike_frac']:.0%} of each batch is drawn among windows with a spike in the horizon"
+            + (", apart from the windows from rest" if meta["rest_frac"] else ""))
+    if meta["rest_frac"]:
+        log(f"{meta['rest_frac']:.0%} of each batch starts from rest just before a stimulus")
     if meta["spike_weight"]:
         head_loss = (f"van Rossum loss (tau {model.spike_head.tau / (store.rate_hz * 1e-3):g} ms)"
                      if meta["spike_loss"] == "vr" else "earth mover's loss (counts kept, mean over the horizon)")
@@ -179,19 +226,45 @@ def main() -> int:
             f"{head_loss} x {meta['spike_weight']:g}")
     if spike_emd.weight:
         log(f"spike EMD loss on the median (spike-ms) x {spike_emd.weight:g}: soft spikes at {spike_emd.theta_mV:g} mV "
-            f"(width {spike_emd.width_mV:g} mV, rearm {spike_emd.rearm_mV:g} mV below)")
+            f"(width {spike_emd.width_mV:g} mV, rearm {spike_emd.rearm_mV:g} mV below"
+            + ("; counted whole, soft gradient)" if spike_emd.hard else ")"))
     if k_support:
         log(f"each example gets {k_support} support window(s) from other sweeps of the same cell, "
             + ("through a cell embedder "
                f"({sum(p.numel() for p in model.cell_embedder.parameters()) / 1e6:.2f}M parameters, "
-               f"lr x{cfg.get('embedder_lr_mult', 1.0):g})" if support_mode == "embed" else "as extra rows"))
+               f"lr x{cfg.get('embedder_lr_mult', 1.0):g})" if support_mode == "embed" else "as extra rows")
+            + {"spread": ", showing steps over the cell's range of currents and its other kinds of stimulus",
+               "near": ", up to half of them nearest to the target's stimulus, the others showing steps over the cell's "
+                       "range of currents and its other kinds of stimulus"}.get(meta["support_pick"], ""))
+    if hasattr(model, "cell_reader"):
+        log(f"cell reader ({sum(p.numel() for p in model.cell_reader.parameters()) / 1e6:.2f}M parameters): the forecast "
+            f"tokens look up the support windows; lr {cfg.get('reader_lr') or cfg.get('sample_lr') or cfg['lr']:g}")
 
+    needs_mV = hasattr(model, "sample_head") and bool(getattr(model.sample_head, "spike_weight", 0))   # resp_loc_scale
+    if hasattr(model, "sample_head"):
+        sh = model.sample_head
+        log(f"sample head ({sum(p.numel() for p in sh.parameters()) / 1e6:.2f}M parameters): {sh.n_samples} samples, "
+            + (f"flow matching x {sh.weight:g} ({sh.transform_label()}, "
+               f"{sh.draws} noise draws per window"
+               + (f", {sh.grid_share:.0%} of them at the sampler's times" if sh.grid_share else "") + f", {sh.solver} sampler"
+               + (f" on the time grid (i / steps)^{sh.grid_power:g}" if sh.grid_power != 1 else "")
+               + (f", started from t = {sh.t_min:g}" if sh.t_min else "")
+               + (f", residual clipped to +/-{sh.clip:g}" if sh.clip else "")
+               + (f", low-passed at {sh.lowpass_khz:g} kHz" if sh.lowpass_khz else "") + ", "
+               f"{sh.steps} steps to sample)" if sh.kind == "flow" else f"energy score x {sh.weight:g}")
+            + (f", on differences at lags {list(sh.diff_lags)} x {sh.diff_weight:g}"
+               if getattr(sh, "diff_weight", 0) else "")
+            + (f", on van Rossum-filtered soft spikes x {sh.spike_weight:g}" if getattr(sh, "spike_weight", 0) else "")
+            + (" (only what comes after the encoder trains, on a frozen backbone in eval mode)" if cfg.get("freeze_backbone")
+               else " (backbone frozen to it)" if sh.detach_tokens else "")
+            + f"; lr {cfg.get('sample_lr') or cfg['lr'] * cfg.get('embedder_lr_mult', 1.0):g}")
     workers = cfg["workers"]
     data = DataLoader(
         WindowBatches(shards, batch_size=bs, context_len=C, horizon=H, norm=cfg["norm"], seed=[cfg["seed"], step],
                       clamp_modes=cfg["clamp_modes"], norm_stats=meta["norm_stats"], support_sweeps=k_support,
                       support_mode=support_mode, support_candidates=n_cand, spike_frac=meta["spike_frac"],
-                      spike_train=hasattr(model, "spike_head"), spike_emd=bool(spike_emd.weight)),
+                      spike_train=hasattr(model, "spike_head"), spike_emd=bool(spike_emd.weight) or needs_mV,
+                      rest_frac=meta["rest_frac"], support_pick=meta["support_pick"]),
         batch_size=None, num_workers=workers, pin_memory=True, persistent_workers=workers > 0,
         prefetch_factor=4 if workers else None)
     val_path = run_dir / "val_set.npz"
@@ -207,7 +280,9 @@ def main() -> int:
                                     seed=cfg["eval_seed"])
         val_support = None
         if k_support:   # its own rng, so the val windows are the same as a run without support
-            val_support = SupportSampler(store, C + H, split="val", clamp_modes=cfg["clamp_modes"]).sample(
+            val_support = SupportSampler(store, C + H, split="val", clamp_modes=cfg["clamp_modes"],
+                                         stimuli=load_stimuli(store) if meta["support_pick"] != "varied" else None,
+                                         near=meta["support_pick"] == "near").sample(
                 np.random.default_rng([cfg["eval_seed"], SUPPORT_SEED]), val_r, k_support, n_cand)
         save_eval_set(val_path, store, val_w, val_r, val_support)
     writer = SummaryWriter(run_dir / "tb", purge_step=step + 1 if ckpt else 0)
@@ -221,7 +296,7 @@ def main() -> int:
         raw = {}
         if ema and cfg.get("eval_raw", True):
             df, extra = evaluate(model, cfg["norm"], store, val_w, val_r, C, H, batch_size=bs, loss_space=loss_space,
-                                 support=val_support, support_mode=support_mode, spike_emd=spike_emd)
+                                 support=val_support, support_mode=support_mode, spike_emd=spike_emd, samples=False)
             raw = {f"raw_{k}": v for k, v in headline(df, extra["loss"]).items() if k in ("loss", "cc_crps")}
         with averaged():
             df, extra = evaluate(model, cfg["norm"], store, val_w, val_r, C, H, batch_size=bs, loss_space=loss_space,
@@ -268,7 +343,16 @@ def main() -> int:
                 for k, v in parts.items():
                     part_sums[k] = part_sums.get(k, 0.0) + v
                 n_micro += 1
-            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])
+            if hasattr(model, "sample_head"):   # clipped on its own: its gradient would throttle the backbone's
+                head_params = list(model.sample_head.parameters())
+                gn_sample = torch.nn.utils.clip_grad_norm_(head_params, cfg.get("sample_grad_clip", cfg["grad_clip"]))
+                ids = {id(p) for p in head_params}
+                gn = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if id(p) not in ids],
+                                                    cfg["grad_clip"])
+                gn = gn if torch.isfinite(gn_sample) else gn_sample
+            else:
+                gn_sample = None
+                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])
             if torch.isfinite(gn):
                 opt.step()
                 if ema:
@@ -291,6 +375,7 @@ def main() -> int:
             if step % cfg["log_every"] == 0:
                 dt = time.time() - t_log - paused
                 vals = {"loss": float(loss_sum) / n_micro, "lr": sched.get_last_lr()[0], "grad_norm": float(gn),
+                        **({"grad_norm_sample": float(gn_sample)} if gn_sample is not None else {}),
                         "windows_per_s": n_micro * bs / dt, "peak_mem_gib": torch.cuda.max_memory_allocated() / 2**30}
                 if len(part_sums) > 1:   # quantile alone is the loss
                     vals.update({f"loss_{k}": float(v) / n_micro for k, v in part_sums.items()})

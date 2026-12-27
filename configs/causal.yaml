@@ -1,0 +1,52 @@
+# Train the causal simulator from scratch (scripts/train_causal.py; patchfm.model.causal). Output: $PATCHFM_RUNS_ROOT/<run_name>/
+# Stage 1 of the best model so far (cs_v3d, F:\runs\causal_pilot\REPORT.md):
+#   1. this file: cs_v3, 40k steps from scratch, kinds in their natural proportions;
+#   2. cs_v3c: cs_v3/last + 20k steps at lr 1e-4 (configs/causal_continue.yaml without kind_share and long_start_frac);
+#   3. cs_v3d: cs_v3c/last + 80k steps, ramps and noise at 10% each (configs/causal_continue.yaml).
+run_name: cs_v3
+shards: v1_25k_f16
+clamp_modes: [CC, I0]
+
+model:                         # CausalSim settings (fixed once the run starts); see causal.DEFAULTS
+  patch: 32                    # 1.28 ms at 25 kHz
+  width: 384
+  layers: 8
+  heads: 6
+  context: 1024                # tokens a window holds (1.31 s); simulation slides a window of this many
+  head_width: 384
+  head_blocks: 3
+  draws: 4                     # flow-matching draws per patch per step
+  grid_share: 0.5              # share of draws at the sampler's times (u ** 2), the rest logit-normal
+  history_noise: 0.25          # per window, noise of sd up to this (model units: 4.6 mV) on the voltage the tokens are given
+  history_scale: 0.1           # and everything above -30 mV scaled by 1 +/- up to this (against drift in rollouts: causal.py)
+
+support_sweeps: 8              # windows of the cell's other sweeps
+support_length: 8192           # samples each (328 ms)
+support_pick: near             # up to half of them nearest to the target's stimulus (SupportSampler)
+start_frac: 0.5                # windows that start where the sweep starts; the rest anywhere in it
+state_weight: 4.0              # loss weight 1 + this in patches whose previous patch reaches above -40 mV (never by the patch drawn: model.sweeps)
+input_noise: 0.02              # sd (model units, x 18.5 mV) of noise on the voltage the tokens are given
+
+batch_size: 8                  # windows per micro-batch (16 x 1024 tokens overflows 8 GB)
+grad_accum: 2
+lr: 3.0e-4
+min_lr_frac: 0.1
+warmup_steps: 1000
+weight_decay: 0.05
+grad_clip: 1.0
+max_steps: 40000               # optimizer steps
+ema_decay: 0.999
+
+workers: 6
+gpu_memory_fraction: 0.8         # cap on what training holds (peak use 4.4 of 8 GB), leaving room to simulate alongside it
+seed: 0
+log_every: 50
+eval_every: 1000               # val loss of the EMA weights on fixed val windows
+eval_windows: 256              # also logged by dandiset (val_<id>)
+sim_every: 2000                # simulated val sweeps from their start (val/sim_step_NNNNNN.png); 0: never
+sim_sweeps: 8                  # fixed for the run, spread over dandisets and stimulus kinds
+sim_draws: 8                   # simulations of each: 10-90% band, median, three drawn
+sim_ms: 1300                   # the whole window (Allen steps start at ~1 s)
+sim_history_noise: 0.1         # as the test kit scores
+save_every_minutes: 10
+snapshot_every: 5000

@@ -27,6 +27,7 @@ class DandisetSpec:
     pilot_path: str | None = None
     expected_assets: int | None = None
     unit_fix: dict | None = None  # {response_scale, stimulus_scale} applied to claimed-SI values
+    clamp_modes: list | None = None  # shard build: these modes instead of shards.yaml's include_clamp_modes
 
 
 def load_config(path: Path = paths.DEFAULT_CONFIG) -> list[DandisetSpec]:

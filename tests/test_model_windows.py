@@ -202,3 +202,29 @@ def test_spike_oversampling(pilot_shards):
     b = next(iter(WindowBatches(pilot_shards, batch_size=8, context_len=C, horizon=H, norm="fixed", seed=[0],
                                 clamp_modes=["CC"], spike_frac=0.5)))
     assert b["context"].shape == (16, C)
+
+
+def test_spike_frac_holds_on_average_for_small_batches(monkeypatch):
+    """spike_frac 0.25 at batch size 2 asks for half a window: it must come up every other batch, not be rounded to 0."""
+    from patchfm.model import windows as mw
+
+    class Store:
+        def sample_windows(self, rng, n, length, **kw):
+            return np.zeros((n, length, 2)), np.full(n, -1)
+
+    monkeypatch.setattr(mw, "has_spike", lambda store, w, c: np.ones(len(w), bool))
+    rng, drawn = np.random.default_rng(0), []
+
+    def count(store, rng_, n, length, **kw):        # the first draw of a batch is its ordinary windows
+        drawn.append(n)
+        return np.zeros((n, length, 2)), np.full(n, -1)
+
+    monkeypatch.setattr(Store, "sample_windows", count)
+    for n, frac, want in ((2, 0.25, 0.25), (8, 0.25, 0.25), (3, 0.5, 0.5), (4, 0.0, 0.0)):
+        ordinary = []
+        for _ in range(2000):
+            drawn.clear()
+            _, rows = mw.sample_with_spikes(Store(), rng, n, 8, 4, frac)
+            assert len(rows) == n
+            ordinary.append(drawn[0])
+        assert abs(1 - np.mean(ordinary) / n - want) < 0.03

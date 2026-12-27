@@ -16,8 +16,9 @@ import torch
 from chronos.chronos2.model import Chronos2Model
 from chronos.chronos_bolt import InstanceNorm
 
-from patchfm.model.cell_embedder import load_cell_embedder, save_cell_embedder
+from patchfm.model.cell_embedder import load_cell_embedder, load_cell_reader, save_cell_embedder, save_cell_reader
 from patchfm.model.spike_emd import SpikeEMD
+from patchfm.model.sample_head import diff_energy_score, energy_score, load_sample_head, save_sample_head
 from patchfm.model.spike_head import load_spike_head, save_spike_head
 from patchfm.model.windows import NORMS, PATCH, PRENORMALIZED
 
@@ -67,7 +68,9 @@ def load_model(name_or_path, norm: str | None = None, device="cuda") -> tuple[Ch
     model = model.to(device)
     if Path(name_or_path).is_dir():
         load_cell_embedder(model, Path(name_or_path))
+        load_cell_reader(model, Path(name_or_path))
         load_spike_head(model, Path(name_or_path))
+        load_sample_head(model, Path(name_or_path))
     meta["norm"] = norm
     return model, meta
 
@@ -78,7 +81,7 @@ def save_model(model: Chronos2Model, path: Path, meta: dict, horizon: int) -> No
     cc.max_output_patches = max(cc.max_output_patches, -(-horizon // PATCH))
     model.config.chronos_config = dict(cc.__dict__)
     path.mkdir(parents=True, exist_ok=True)
-    extras = [name for name in ("cell_embedder", "spike_head") if hasattr(model, name)]
+    extras = [name for name in ("cell_embedder", "cell_reader", "spike_head", "sample_head") if hasattr(model, name)]
     if extras:   # saved on their own; Chronos2Model.from_pretrained doesn't know them
         model.save_pretrained(path, state_dict={k: v for k, v in model.state_dict().items()
                                                 if k.split(".")[0] not in extras})
@@ -86,8 +89,12 @@ def save_model(model: Chronos2Model, path: Path, meta: dict, horizon: int) -> No
         model.save_pretrained(path)
     if "cell_embedder" in extras:
         save_cell_embedder(model, path)
+    if "cell_reader" in extras:
+        save_cell_reader(model, path)
     if "spike_head" in extras:
         save_spike_head(model, path)
+    if "sample_head" in extras:
+        save_sample_head(model, path)
     (path / META_FILE).write_text(json.dumps(meta, indent=1, default=str))
 
 
@@ -115,7 +122,8 @@ def quantile_loss(q_preds: torch.Tensor, target: torch.Tensor, quantiles: torch.
 
 
 def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh", spike_emd: SpikeEMD | None = None,
-            parts: dict | None = None) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
+            parts: dict | None = None, out: dict | None = None
+            ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
     """(loss over target rows, response quantiles [n, Q, H] in model input units, spike rate [n, H] or None).
 
     Target rows are the ones whose future covariates are NaN (windows.chronos2_batch): one response
@@ -137,8 +145,15 @@ def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh", spik
     earth mover's distance (spike-ms) between its soft spikes and the recording's, over the CC/I0 windows.
     Soft spikes are defined in mV, so the batch needs "resp_loc_scale" (windows.response_loc_scale).
 
+    A model with a sample head (patchfm.model.sample_head) also draws sample trajectories [n, m, H] (model units)
+    around the median, put in out["samples"] if out is given. A flow head (kind "flow") draws them only then, and adds
+    its flow-matching loss times its weight; for an energy head (kind "energy"), their energy score against the target, times the head's
+    weight, is added to the loss, and with its diff_weight that of their differences at its diff_lags; with its
+    spike_weight, also the energy score of their soft spike trains
+    after van Rossum's filter (CC/I0 windows; needs "resp_loc_scale", as spike_emd does).
+
     parts, if given, gets the loss's terms (detached): quantile, and spike_head / emd (the spike EMD on the median) /
-    count (its spike count error, logged only) where they apply.
+    count (its spike count error, logged only) / energy / energy_diff / energy_spike / flow where they apply.
     """
     if loss_space not in LOSS_SPACES:
         raise ValueError(f"loss_space must be one of {LOSS_SPACES}, got {loss_space!r}")
@@ -150,7 +165,7 @@ def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh", spik
     drop = {"embed_support", "spike_train", "resp_loc_scale"} | ({"future_target"} if loss_space == "linear" else set())   # linear: skip its own loss
     context = batch["context"][is_target]
     batch = {k: v for k, v in batch.items() if k not in drop}
-    has_embedder = hasattr(model, "cell_embedder")
+    has_embedder, reader = hasattr(model, "cell_embedder"), getattr(model, "cell_reader", None)
     if has_embedder != (support is not None):
         raise ValueError("a model with a cell embedder needs the batch's embed_support, and only such a model takes it")
     if has_embedder:   # the cell vector goes onto every input token of the target response rows
@@ -158,22 +173,38 @@ def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh", spik
         bias = torch.zeros(len(is_target), cell.shape[-1], device=cell.device, dtype=cell.dtype)
         bias[is_target] = cell
         model.encoder.row_bias = bias
+    if reader is not None:   # the forecast tokens look up the support sweeps, with the stimulus at their own time
+        if support is None:
+            raise ValueError("a model with a cell reader needs the batch's embed_support")
+        stim = batch["future_covariates"][torch.nonzero(is_target).squeeze(-1) - 1]     # its row comes just before
+        reader.pending = (support, stim, is_target)
     try:
-        out = model(**batch)
+        res = model(**batch)
     finally:
+        if reader is not None:
+            reader.pending = None
         if has_embedder:
             model.encoder.row_bias = None
-    q = out.quantile_preds[is_target]
+    q = res.quantile_preds[is_target]
     head, rate = getattr(model, "spike_head", None), None
     if head is not None:
         tokens, head.tokens = head.tokens, None
         rate = head(tokens[is_target])[:, :q.shape[-1]]
+    sampler, samples = getattr(model, "sample_head", None), None
+    i_med = int(torch.argmin((model.quantiles.to(q) - 0.5).abs()))
+    if sampler is not None:
+        tokens, sampler.tokens = sampler.tokens, None
+        s_tokens, s_median = tokens[is_target], q[:, i_med].detach()
+        if sampler.kind == "energy" or out is not None:   # a flow head samples only when asked (evaluation)
+            samples = sampler(s_tokens, s_median)
+        if out is not None:
+            out["samples"] = samples
     if target is None:
         return None, q, rate
     if loss_space == "linear":
         loss = quantile_loss(q, target[is_target], model.quantiles)
     else:
-        loss = out.loss * is_target.numel() / is_target.sum()
+        loss = res.loss * is_target.numel() / is_target.sum()
     if parts is not None:
         parts["quantile"] = loss.detach()
     if head is not None and head.loss_weight:
@@ -190,7 +221,7 @@ def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh", spik
             raise ValueError("the spike_emd loss needs the batch's resp_loc_scale")
         loc, scale = loc_scale[:, :1], loc_scale[:, 1:]
         true = target[is_target]
-        med = q[:, int(torch.argmin((model.quantiles.to(q) - 0.5).abs()))]
+        med = q[:, i_med]
         v0 = context[:, -1:]
         cc = (torch.isfinite(loc_scale).all(-1) & torch.isfinite(true).all(-1) & torch.isfinite(v0[:, 0]))
         if cc.any():
@@ -199,4 +230,35 @@ def forward(model: Chronos2Model, batch: dict, loss_space: str = "arcsinh", spik
             loss = loss + spike_emd.loss(e, c)
             if parts is not None:
                 parts["emd"], parts["count"] = e.mean().detach(), c.mean().detach()
+    if sampler is not None and sampler.weight and sampler.kind == "flow":
+        fm = sampler.loss(s_tokens, s_median, target[is_target])
+        loss = loss + sampler.weight * fm
+        if parts is not None:
+            parts["flow"] = fm.detach()
+    elif sampler is not None and sampler.weight:
+        true = target[is_target]
+        es = energy_score(samples, true).mean()
+        loss = loss + sampler.weight * es
+        if parts is not None:
+            parts["energy"] = es.detach()
+        if sampler.diff_weight and sampler.diff_lags:
+            es_d = diff_energy_score(samples, true, sampler.diff_lags).mean()
+            loss = loss + sampler.diff_weight * es_d
+            if parts is not None:
+                parts["energy_diff"] = es_d.detach()
+        if sampler.spike_weight:
+            if loc_scale is None:
+                raise ValueError("the sample head's spike term needs the batch's resp_loc_scale")
+            loc, scale = loc_scale[:, :1], loc_scale[:, 1:]
+            v0 = context[:, -1:]
+            cc = (torch.isfinite(loc_scale).all(-1) & torch.isfinite(true).all(-1) & torch.isfinite(v0[:, 0]))
+            if cc.any():
+                lc, sc = loc[cc], scale[cc]
+                v0_mV = (v0[cc] * sc + lc)[:, 0]
+                xs = sampler.spike_trace(samples[cc] * sc[:, None] + lc[:, None], v0_mV[:, None].expand(-1, samples.shape[1]))
+                ys = sampler.spike_trace(true[cc] * sc + lc, v0_mV).detach()
+                es_spk = energy_score(xs, ys).mean()
+                loss = loss + sampler.spike_weight * es_spk
+                if parts is not None:
+                    parts["energy_spike"] = es_spk.detach()
     return loss, q, rate

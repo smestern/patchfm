@@ -1,0 +1,22 @@
+# Three fast-spiking Pvalb cells inhibiting each other (all pairs, GABA_A), each driven by its own Poisson
+# excitation. Replicas 0-1 without inhibition (control), 2-3 with it. Strong drive: the cells fire irregularly
+# on their own; with inhibition the most excitable one wins. (cs_v3d sent these cells into a flat depolarised state.)
+model: cs_v3e/final
+seed: 0
+duration_ms: 1000
+replicas: 4
+prompt: true
+sim: {steps: 16, solver: heun, history_noise: 0.1}
+nodes:
+  i1: {pick: {dandisets: ["000020"], genotype: Pvalb, max_width_ms: 0.5, min_rate_hz: 60}, drive: [{amp_rheo: 0.6}]}
+  i2: {pick: {dandisets: ["000020"], genotype: Pvalb, max_width_ms: 0.5, min_rate_hz: 60}, drive: [{amp_rheo: 0.6}]}
+  i3: {pick: {dandisets: ["000020"], genotype: Pvalb, max_width_ms: 0.5, min_rate_hz: 60}, drive: [{amp_rheo: 0.6}]}
+background:
+  - {receptor: AMPA, rate_hz: 20, n_inputs: 100, weight_nS: 1.0}     # 2 kHz of 1 nS events onto every cell
+connections:
+  - {pre: i1, post: i2, receptor: GABA_A, weight_nS: [0, 0, 10, 10], delay_ms: 1.5}
+  - {pre: i2, post: i1, receptor: GABA_A, weight_nS: [0, 0, 10, 10], delay_ms: 1.5}
+  - {pre: i2, post: i3, receptor: GABA_A, weight_nS: [0, 0, 10, 10], delay_ms: 1.5}
+  - {pre: i3, post: i2, receptor: GABA_A, weight_nS: [0, 0, 10, 10], delay_ms: 1.5}
+  - {pre: i1, post: i3, receptor: GABA_A, weight_nS: [0, 0, 10, 10], delay_ms: 1.5}
+  - {pre: i3, post: i1, receptor: GABA_A, weight_nS: [0, 0, 10, 10], delay_ms: 1.5}
