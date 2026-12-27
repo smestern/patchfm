@@ -1,5 +1,5 @@
 # Continue a trained causal simulator with a new learning-rate schedule (scripts/train_causal.py --config configs/causal_continue.yaml).
-# These are cs_v3d's settings, the best model so far (F:\runs\causal_pilot\REPORT.md). The weights and EMA come from init_from;
+# These are cs_v3d's settings (F:\runs\causal_pilot\REPORT.md); the current model is configs/causal_v3g.yaml. The weights and EMA come from init_from;
 # the optimizer and schedule start fresh. Validation windows are drawn as in causal.yaml (not balanced), so val losses compare.
 run_name: cs_v3d
 shards: v1_25k_f16
