@@ -52,20 +52,20 @@ The model is small by today's standards (25M parameters), and the whole thing wa
 
 ## What can it do?
 
-The idea with this foundation model is that it can be dropped in in place of other ODE-like models (think Hodgkin-Huxley or AdEx). It's fairly good at creating whole sweeps from rest. The spike height and timing are close. Below is an example of a variety of cells that were held out from training (validation cells). To keep myself honest, I didn't pick the nicest sweeps. Each cell gets the same sweep by rule (the third of its four test currents).
+The idea with this foundation model is that it can be dropped in in place of other ODE-like models (think Hodgkin-Huxley or AdEx). It's fairly good at creating whole sweeps from rest. The spike height and timing are close. Below is an example of a variety of cells that were held out from training (validation cells). I didn't pick the nicest sweeps here. Each cell gets the third of its four test currents.
 
 ![alt text](figures/results_whole.png)
 
-Most of these look close: the firing rate, the adaptation, even how the voltage relaxes after the step. Not all of them, though. Cell 469 goes into depolarization block in the recording but keeps firing in the simulation, and cell 603 fires too much. Across all 72 test sweeps of these 18 cells, the simulated and recorded spike counts correlate at r = .96 (three seeds). On 18 other validation cells, outside the set I used to compare models, the correlation is .87. So there is some optimism baked into the first number, but not a lot.
+Most of these look close (firing rate, adaptation, and how the voltage relaxes after the step), but not all. Cell 469 goes into depolarization block in the recording but keeps firing in the simulation, and cell 603 fires too much. Across all 72 test sweeps of these 18 cells, the simulated and recorded spike counts correlate at r = .96 (three seeds). On 18 other validation cells, outside the set I used to compare models, the correlation is .87. So the first number is likely a bit optimistic.
 
 The spikes themselves look realistic too. Spike heights vary a bit more than in the recordings (an sd of 3.6 to 4.0 mV, against 2.3 mV), but they no longer jump around the way they did in the chunked model.
 
 Notably, the model was trained on a variety of stimuli, so it's fairly good at predicting things ranging from square pulses to noise input:
 ![alt text](figures/results_kinds.png)
 
-The ramp is the weak spot here. The cell fires six spikes near the top of the ramp, and the simulation fires none in this draw (four in the other). More on that below.
+The ramp is the weakest of these. The cell fires six spikes near the top of the ramp, and the simulation fires none in this draw (four in the other). More on that below.
 
-Since the model runs patch by patch, it should also follow a stimulus that changes partway through. To test this, I gave the cells steps that switch current halfway, a stimulus none of them was ever recorded with. When the step goes up, firing speeds up in 17 of 18 cells. When it goes down, firing slows in 17 of 18. And once the stimulus ends, the simulated cells stop firing, as they should.
+Since the model runs patch by patch, it should also follow a stimulus that changes partway through. To test this, I gave the cells steps that switch current halfway, a stimulus none of them was ever recorded with. When the step goes up, firing speeds up in 17 of 18 cells. When it goes down, firing slows in 17 of 18. Once the stimulus ends, the simulated cells stop firing.
 ![alt text](figures/results_switch.png)
 
 As an example, I created a small demo site where you can draw an arbitrary stimulus and have it fed to the model. This can be found here: [patchfm.smestern.com](https://patchfm.smestern.com/)
@@ -88,14 +88,14 @@ And a large(ish) network model of 800 neurons:
 
 ## Limitations and what failed
 
-I have to be honest. The simulations are slow. Much, much slower than simply using a LIF or AdEx model. For the network model, the simulations take about 21 s of wall time per 1 s of simulation. The upside is that this barely changes with the number of cells, since they're all batched on the GPU together.
+I have to be honest. The simulations are slow. Much, much slower than simply using a LIF or AdEx model. For the network model, the simulations take about 21 s of wall time per 1 s of simulation. However, this barely changes with the number of cells, since they're batched on the GPU.
 
 Next, the model is reluctant near threshold. It struggles with ramps (as above), and in networks it tends to stay quiet under mild Poisson drive, where a real cell would fire now and then. In contrast, it over-fires on noise stimuli, which started when I added the second batch of datasets. My guess is that both come down to the data mix (most of the data is steps and short pulses), and the dataset still needs balancing.
 
 The model also gets sag wrong. On hyperpolarizing steps in human cells, it gets how far the voltage drops almost exactly (r = .98). But where a cell has a lot of sag, the model gives it about half (a median sag ratio of .16, against .37 recorded). In other words, it seemingly regresses towards an average sag rather than reading it from the cell.
 ![alt text](figures/sag.png)
 
-Data hygiene matters more than I expected. Recording noise can't be predicted, so the noisiest recordings take a big share of the loss. One dataset (001746) has about a tenth of its sweeps with very loud noise, and it takes 62% of the validation loss with only 17% of the data. Cells with mains hum I dropped entirely (205 cells, about 6 hours), rather than filtering them, so the model wouldn't learn the hum.
+Cleaning the data also mattered more than I expected. Recording noise can't be predicted, so the noisiest recordings take a big share of the loss. One dataset (001746) has about a tenth of its sweeps with very loud noise, and it takes 62% of the validation loss with only 17% of the data. Cells with mains hum I dropped entirely (205 cells, about 6 hours), rather than filtering them, so the model wouldn't learn the hum.
 ![alt text](figures/hygiene.png)
 
 Lastly, exact spike timing was never the goal, since real cells jitter. But the *distribution* of spike timings should match the cell's, and I haven't checked that properly yet.
@@ -112,11 +112,11 @@ On the way I tried several techniques that didn't work:
 | 5 ms patches | worse |
 | own-output training, chunked forecasts | scrambled rhythm |
 
-If there's one lesson here, it's that validation loss is not simulation quality. The bigger model is the clearest case: better on the loss, worse at actually simulating cells. In the end, the only test I trust is simulating whole sweeps from rest and comparing them to the recordings.
+The main takeaway for me is that validation loss doesn't tell you much about simulation quality. The bigger model had a lower validation loss but simulated cells worse. So I now judge models by simulating whole sweeps from rest and comparing them to the recordings.
 
 ## Next
 
-Ideally, we use more datasets. There are several more dandisets across several different species, and other stimulus families I haven't touched. The store also holds about 15k voltage clamp sweeps that the model never sees. Teaching it voltage clamp too would be a neat test of whether it has learned the cell, or just learned current clamp.
+Ideally, we use more datasets. There are several more dandisets across several different species, and other stimulus families I haven't touched. The store also holds about 15k voltage clamp sweeps that the model never sees. It would be interesting to see if the model could learn voltage clamp too (that is, whether it has learned the cell, or just current clamp).
 
 Potentially, a larger context model could help too. Right now the model sees 1.3 s at a time, which is fine for most steps but short for long protocols. This current iteration was limited by my home GPU (4060). Faster sampling would help with the speed problem as well.
 
