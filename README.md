@@ -33,8 +33,8 @@ ref = reference_height(support, largest_current(stim), 25_000)
 volt = model.simulate(torch.as_tensor(stim)[None], torch.as_tensor(support)[None], torch.tensor([ref]))
 ```
 
-The weights are trained on the DANDI dandisets in `configs/dandisets.yaml`. Cite those datasets, and follow their
-licenses, when you use the weights.
+The code and the weights are released under the [MIT license](LICENSE). The weights are trained on the DANDI
+dandisets in `configs/dandisets.yaml`. Cite those datasets, and follow their licenses, when you use the weights.
 
 ## Phase A: data
 
